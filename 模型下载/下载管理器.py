@@ -35,6 +35,20 @@ CHUNK = 64 * 1024
 _lock = threading.Lock()
 
 
+def run_checkup():
+    """调用同目录的 体检.py，返回本机朗读功能就绪状态。"""
+    try:
+        import importlib.util
+        path = os.path.join(HERE, "体检.py")
+        spec = importlib.util.spec_from_file_location("_reader_checkup", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.run()
+    except Exception as e:
+        return {"groups": [], "summary": {"ok": 0, "warn": 0, "miss": 0,
+                "conclusion": "体检失败：" + str(e)[:200]}, "missing": []}
+
+
 def human(n):
     try:
         n = float(n)
@@ -412,11 +426,20 @@ input:focus{border-color:#2563eb}
 .form .full{grid-column:1/-1}
 .msg{color:#7ee2a8;font-size:13px;min-height:18px;margin-top:8px}
 .extract{margin-top:10px;padding-top:10px;border-top:1px dashed #3a4250;color:#e0a0f0;font-size:13px}
+.chk{font-size:13px}.chk .g{margin:10px 0 4px;color:#cbd2dd;font-weight:600}
+.chk .row{display:flex;gap:8px;padding:3px 0;align-items:flex-start}
+.chk .m{min-width:52px;font-size:11px;padding:2px 6px;border-radius:6px;text-align:center;white-space:nowrap}
+.chk .m.ok{background:#1b4d2e;color:#7ee2a8}.chk .m.warn{background:#4a3a12;color:#ffd97a}
+.chk .m.miss{background:#4a2020;color:#ff8a8a}
+.chk .nm{color:#dfe4ec}.chk .dt{color:#9aa4b2;font-size:12px}
+.chk .concl{margin-top:10px;padding:10px 12px;border-radius:8px;background:#233043;color:#bcd6ff;font-size:13px}
 </style></head><body>
 <div class="wrap">
 <div class="box">
 <h1>模型下载管理器</h1>
-<div class="sub">每个任务可单独「开始 / 暂停 / 继续 / 取消」；暂停后不再下载，继续从断点接上。全部在本机运行。</div>
+<div class="sub">按顺序装完下面任务，点「一键体检」看是否全部就绪。每个任务可单独「开始 / 暂停 / 继续 / 取消」，暂停后从断点接上。全部在本机运行。</div>
+<div class="btns"><button class="primary" id="btn-check">一键体检（看还差什么）</button><span id="chk-tip" class="sub" style="margin:0"></span></div>
+<div id="check" class="chk"></div>
 <div id="list"></div>
 </div>
 <div class="box">
@@ -474,6 +497,27 @@ async function tick(){
   }catch(e){}
   setTimeout(tick,1200);
 }
+const M={ok:'就绪',warn:'待启动',miss:'缺失'};
+function renderCheck(r){
+  if(!r||!r.groups||!r.groups.length){document.getElementById('check').innerHTML='';return}
+  let h='';
+  for(const g of r.groups){
+    h+='<div class="g">'+esc(g.title)+'</div>';
+    for(const it of g.items){
+      h+='<div class="row"><span class="m '+it.level+'">'+M[it.level]+'</span>'+
+         '<span><span class="nm">'+esc(it.name)+'</span>'+(it.detail?' <span class="dt">— '+esc(it.detail)+'</span>':'')+'</span></div>';
+    }
+  }
+  h+='<div class="concl">'+esc(r.summary.conclusion)+'</div>';
+  document.getElementById('check').innerHTML=h;
+}
+document.getElementById('btn-check').onclick=async()=>{
+  const tip=document.getElementById('chk-tip');tip.textContent='正在检查本机文件…';
+  try{
+    const r=await (await fetch('/checkup?t='+Date.now())).json();
+    renderCheck(r);tip.textContent='检查完成 · '+r.summary.ok+' 就绪 / '+r.summary.warn+' 待启动 / '+r.summary.miss+' 缺失';
+  }catch(e){tip.textContent='检查失败：'+e}
+};
 document.getElementById('btn-add').onclick=async()=>{
   const body={name:document.getElementById('f-name').value.trim(),
     url:document.getElementById('f-url').value.trim(),
@@ -503,7 +547,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith("/api"):
+        if self.path.startswith("/checkup"):
+            self._json(run_checkup())
+        elif self.path.startswith("/api"):
             self._json({"tasks": [_tasks[k].snapshot() for k in _tasks]})
         elif self.path.startswith("/open"):
             tid = ""
