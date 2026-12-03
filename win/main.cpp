@@ -226,7 +226,17 @@ bool IsPortListening(unsigned short port) {
 }
 
 std::wstring FindPythonw() {
-    // 优先使用已安装 sherpa-onnx 的 WorkBuddy Python 3.13，再回退 PATH/其他版本
+    // 让别人电脑零依赖：首选项目自带的便携 Python（含 sherpa-onnx 等全部依赖）。
+    std::wstring proj = FindProjectRoot();
+    const wchar_t* bundled[] = {
+        L"\\runtime_portable\\Python\\pythonw.exe",
+        L"\\runtime\\pythonw.exe"
+    };
+    for (const wchar_t* c : bundled) {
+        std::wstring p = proj + c;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    // 回退：已装 sherpa-onnx 的 WorkBuddy Python，再回退 PATH 上的系统 Python。
     wchar_t profile[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {

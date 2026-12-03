@@ -35,6 +35,35 @@ CHUNK = 64 * 1024
 _lock = threading.Lock()
 
 
+def ensure_py7zr():
+    """确保 py7zr 可用（用于解压 .7z）。别人电脑啥都没装也能用：
+    1) 已装则直接用；2) 否则从项目自带 vendor/ 里的 wheel 离线安装（不联网）；
+    3) 都没有再尝试系统 7z.exe。返回 (module或None, 提示文字)。
+    """
+    try:
+        import py7zr  # type: ignore
+        return py7zr, ""
+    except ImportError:
+        pass
+    vendor = os.path.join(HERE, "vendor")
+    if os.path.isdir(vendor) and any(f.endswith(".whl") for f in os.listdir(vendor)):
+        # 装到项目内的 _deps 目录，不污染全局 Python，也不需管理员权限
+        target = os.path.join(HERE, "_deps")
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-index",
+                 "--find-links", vendor, "--target", target, "--disable-pip-version-check", "py7zr"],
+                capture_output=True, text=True, timeout=180)
+            if r.returncode == 0 or os.path.isdir(os.path.join(target, "py7zr")):
+                if target not in sys.path:
+                    sys.path.insert(0, target)
+                import py7zr  # type: ignore
+                return py7zr, "已从项目自带依赖离线安装 7z 解压支持"
+        except Exception:
+            pass
+    return None, "7z 解压组件缺失：请把 模型下载/vendor/ 整个目录一起带上（无需联网）"
+
+
 def run_checkup():
     """调用同目录的 体检.py，返回本机朗读功能就绪状态。"""
     try:

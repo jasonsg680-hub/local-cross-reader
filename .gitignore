@@ -20,7 +20,25 @@ nul
 
 # ===== 书库 / 用户数据 =====
 library/
-dist/
+dist/*
+!dist/windows/
+dist/windows/*
+# 编译好的 exe 与运行依赖随源码分发，别人 clone 后可零构建直接运行
+!dist/windows/LocalReader.exe
+!dist/windows/WebView2Loader.dll
+!dist/windows/app.ico
+!dist/windows/start.bat
+!dist/windows/service.vbs
+!dist/windows/启动阅读器.bat
+!dist/windows/启动服务.vbs
+!dist/windows/放行手机访问.bat
+!dist/windows/reader/
+!dist/windows/tts/
+!dist/windows/tts/**
+# 但 dist 里的缓存与模型仍不入库
+dist/windows/tts/cache/
+dist/windows/tts/models/
+dist/windows/library/
 参考项目/
 assets/
 
@@ -48,6 +66,14 @@ android/reader.keystore
 *.exe
 *.dll
 *.lib
+# 自带便携 Python 运行时（零依赖运行的关键，必须随源码分发）
+!runtime_portable/
+!runtime_portable/**
+!runtime_portable/Python/*.exe
+!runtime_portable/Python/*.dll
+!runtime_portable/Python/*.pyd
+!runtime_portable/Python/Lib/site-packages/**/*.pyd
+!runtime_portable/Python/Lib/site-packages/**/*.dll
 # WebView2 x64 编译依赖（头文件 + lib/dll）是必需的，例外保留
 !win/third_party/webview2/build/native/x64/
 !win/third_party/webview2/build/native/x64/**
@@ -72,3 +98,14 @@ Thumbs.db
 
 # ===== 本地项目数据（不公开）=====
 .workbuddy/
+
+# ===== 分发必需的二进制（放在最后，覆盖上面的 *.exe / *.dll 排除）=====
+!dist/windows/LocalReader.exe
+!dist/windows/WebView2Loader.dll
+!dist/windows/tts/tts_server.py
+!runtime_portable/Python/python.exe
+!runtime_portable/Python/pythonw.exe
+!runtime_portable/Python/*.dll
+!runtime_portable/Python/*.pyd
+!runtime_portable/Python/Lib/site-packages/**/*.pyd
+!runtime_portable/Python/Lib/site-packages/**/*.dll

@@ -14,12 +14,12 @@
 | 端 | 方式 |
 |---|---|
 | 开发调试 | 根目录执行 `node server.js`，浏览器打开 `http://127.0.0.1:8765` |
-| Windows | 用 VS2022 C++ Build Tools 跑 `win/一键构建.bat`，产物在 `dist/windows/` |
+| Windows | **直接双击 `dist/windows/start.bat`**（仓库已自带编译好的 exe 和全部运行环境，无需编译） |
 | Android | Android Studio 打开 `android/`，构建 APK（见下文签名说明） |
 
-Windows 编译依赖 WebView2 SDK，仓库已自带 `win/third_party/webview2/build/native/` 下的 x64 头文件与库，无需额外下载。
+仓库已自带编译好的 `dist/windows/LocalReader.exe` 与 `runtime_portable/`（Python + 全部依赖），别人 clone 后无需安装或编译即可运行。只有需要修改 C++ 源码时才用 VS2022 跑 `win/一键构建.bat` 重新编译；WebView2 SDK 的 x64 头文件与库已随仓库提供。
 
-构建脚本会同时把仓库内 `启动模板/` 的 `启动阅读器.bat`、`启动服务.vbs` 复制到 `dist/windows/`——所以构建完直接双击 `dist/windows/启动阅读器.bat` 即可，启动脚本会自动探测 Python 并拉起语音服务（不写死作者电脑路径）。
+构建脚本会把仓库内 `launch_templates/` 的 `start.bat`、`service.vbs` 复制到 `dist/windows/`。启动脚本优先使用自带运行时，不写死作者电脑路径。
 
 ---
 
@@ -27,16 +27,17 @@ Windows 编译依赖 WebView2 SDK，仓库已自带 `win/third_party/webview2/bu
 
 AI 朗读走本地 `sherpa-onnx + Kokoro` 多语言模型，纯 CPU 可跑，不联网、不上传文本。
 
+**零运行环境依赖**：Python 3.13 及全部依赖（`sherpa-onnx` / `numpy` / `soundfile` / `py7zr`）已随项目打包在 `runtime_portable/`，别人电脑上**不需要安装 Python、不需要 pip、不需要 7-Zip、不需要编译**。启动脚本会自动优先使用这个自带运行时。
+
 **Windows 上双击根目录 `部署模型.bat`**，它会自动：
 
-1. 检查并安装 Python 依赖（`sherpa-onnx` / `numpy` / `soundfile`）
-2. 从 k2-fsa 官方下载 Kokoro 多语言模型（约 350MB）到 `tts/models/kokoro-multi-lang-v1_0/`
-3. 校验模型文件完整性，已有则跳过
+1. 用自带 Python 从 k2-fsa 官方下载 Kokoro 多语言模型（约 350MB）到 `tts/models/kokoro-multi-lang-v1_0/`
+2. 校验模型文件完整性，已有则跳过
 
-也可命令行执行：
+也可命令行执行（自带 Python）：
 
 ```bash
-python deploy_model.py
+runtime_portable\Python\python.exe deploy_model.py
 ```
 
 模型来源（官方 release，可信）：
@@ -44,13 +45,10 @@ python deploy_model.py
 
 也可以用带界面的下载管理器：双击 `模型下载/打开下载管理器.bat`，在网页里一键下载 Kokoro（自动解压），还能随时暂停/继续；GPT-SoVITS 整合包填自己的直链即可，多个任务可分开控制。详情见 [DETAILS.md](DETAILS.md)。
 
-部署完成后启动语音服务：
+部署完成后直接双击 `dist/windows/start.bat` 即可，无需手动启动语音服务。
+若需手动启动：`runtime_portable\Python\pythonw.exe tts\tts_server.py`（使用自带 Python）。
 
-```bash
-python tts/tts_server.py
-```
-
-服务默认监听 `8766`（同时给 Windows 端和局域网内的手机用）。Windows 端 exe 会自动拉起它，无需手动。
+服务默认监听 `8766`（同时给 Windows 端和局域网内的手机用）。Windows 端 exe 也会自动拉起它，无需手动。
 
 ### 可选：GPT-SoVITS 高级音色（5 个克隆音色）
 
@@ -58,7 +56,7 @@ python tts/tts_server.py
 
 **在另一台电脑上复刻出与作者完全一样的音色**，按这个顺序：
 
-1. 装 Python 3.10+（勾选 Add to PATH），双击根目录 `部署模型.bat` 装依赖 + Kokoro 基础模型。
+1. 双击根目录 `部署模型.bat`（自带 Python，无需安装）下载 Kokoro 基础模型。
 2. 下载 GPT-SoVITS v5 整合包（ModelScope/HuggingFace 上的官方包，MIT 许可），双击 `模型下载/打开下载管理器.bat`，把它的直链填进第 ③ 个任务下载，自动解压到 `ai-voice/GPT-SoVITS-v5/GPT-SoVITS-v5-20261006/`。
 3. 下载**音色资产包**（约 205MB，含 5 个音色参考音频 + 诗歌剧 v4 权重 + 音色清单），填进下载管理器第 ② 个任务的直链，下载后自动解压装配到整合包对应位置。硬件要求：N 卡，显存建议 ≥12GB；诗歌剧音色建议 ≥20GB。
 4. 点下载管理器网页顶部的**「一键体检」**：三组检查（基础朗读 / 整合包底座 / 5 个音色）全绿即表示全部就绪。

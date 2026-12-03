@@ -20,6 +20,15 @@
 - 启动脚本 Python 探测：两份 `启动服务.vbs` 从写死 `~/.workbuddy/.../3.13.12/pythonw.exe` 改为「WorkBuddy 内置 → 项目 runtime → 整合包 runtime → 遍历 PATH 的 pythonw/python」，别人装了普通 Python 也能拉起 8766。顺带修正 `ai-voice/启动服务.vbs` 原先算错的 tts 路径（指向不存在的 `ai-voice/tts/`）。
 - 端到端验证 `.workbuddy/verify_voice_assembly.py`：在临时目录模拟「别人下载音色包→解压装配→体检→逐字节比对作者原始文件」，7 个音色文件全部 MD5 一致，验证复制链路可靠。
 
+### 零运行环境依赖（v2.3）
+- 目标：别人电脑啥都不装，下载下来就能用。Python、pip、7-Zip、编译环境全部不再是前置条件。
+- `runtime_portable/`：随仓库分发的便携 Python 3.13.1（约 124MB），已把 `sherpa-onnx / numpy / soundfile / py7zr` 及全部依赖的 wheel 离线解压进 `Lib/site-packages`（wheel 即 zip，无需 pip、无需联网）。构建脚本 `.workbuddy/build_portable_runtime.py`。
+- 启动器全部改为优先用自带 Python：`win/main.cpp` 的 `FindPythonw()`、`launch_templates/service.vbs`（及 dist/windows、ai-voice 两份）、`部署模型.bat`、`打开下载管理器.bat` 均按「自带 runtime_portable → 项目 runtime → WorkBuddy Python → 系统 PATH」顺序探测，找不到才报错。启动脚本统一英文名 `start.bat` / `service.vbs`，避开中文文件名在 cmd GBK 代码页下的乱码问题。
+- 7z 解压不再依赖外部软件：下载管理器 `_un7z` 用 `py7zr`（已内置）；`模型下载/vendor/` 另备 cp310–cp313 多版本 wheel 作离线兜底。
+- 仓库开白名单让 `dist/windows/LocalReader.exe` + `WebView2Loader.dll` + `reader/` + `tts_server.py` 与 `runtime_portable/` 随源码入库，别人 clone 即得到可运行程序；模型、书库、缓存仍不入库。
+- 端到端验证 `.workbuddy/verify_portable_runtime.py`：仅用自带 Python 启动 TTS、加载 5 个 GPT 音色、合成大肥鱼音色（203KB 有效 WAV）、确认 py7zr 可用，全通过。
+- 顺带修了主线 bug：`tts_server.py` 的 `TtsApp._synth_gpt` 调用了不存在的 `self._looks_wav`（该方法定义在 `PrebuiltManager`），导致 GPT 音色预热失败；已在 `TtsApp` 补上该静态方法。
+
 ## 支持格式
 
 TXT、EPUB、PDF、MOBI / AZW3。支持分页阅读与滚动阅读两种模式。

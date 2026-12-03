@@ -4,7 +4,8 @@ cd /d "%~dp0"
 title 模型下载管理器
 
 set "PYW="
-if exist "%~dp0..\runtime\pythonw.exe" set "PYW=%~dp0..\runtime\pythonw.exe"
+if exist "%~dp0..\runtime_portable\Python\pythonw.exe" set "PYW=%~dp0..\runtime_portable\Python\pythonw.exe"
+if not defined PYW if exist "%~dp0..\runtime\pythonw.exe" set "PYW=%~dp0..\runtime\pythonw.exe"
 if not defined PYW (
   where pythonw >nul 2>nul
   if not errorlevel 1 set "PYW=pythonw"

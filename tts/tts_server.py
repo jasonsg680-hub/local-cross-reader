@@ -303,6 +303,10 @@ def build_tts(model_dir):
 
 
 class TtsApp:
+    @staticmethod
+    def _looks_wav(data):
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
     def __init__(self, model_dir, cache_dir):
         self.model_dir = model_dir
         self.cache_dir = cache_dir
