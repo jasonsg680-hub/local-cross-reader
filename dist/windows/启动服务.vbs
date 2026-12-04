@@ -58,12 +58,6 @@ If Not running8766 Then
   End If
 End If
 
-' ---- 9880: GPT-SoVITS (Uma Musume / Tang Yuge / Manbo voices) ----
-' launch_api.py does its own port check, log redirection and child supervision.
-pkg = proj & "\ai-voice\GPT-SoVITS-v5\GPT-SoVITS-v5-20261006"
-gpy = pkg & "\runtime\python.exe"
-laun = pkg & "\launch_api.py"
-If fso.FileExists(gpy) And fso.FileExists(laun) Then
-  ws.CurrentDirectory = pkg
-  ws.Run """" & gpy & """ -I launch_api.py", 0, False
-End If
+' GPT-SoVITS is intentionally NOT started here. 8766 starts exactly one
+' inference process on first use of a GPT voice, so unused models never
+' occupy VRAM.

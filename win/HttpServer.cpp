@@ -118,6 +118,64 @@ std::string SafeName(const std::string& input) {
     return out.empty() ? std::string("book.txt") : out;
 }
 
+// 递归扫描预合成缓存目录：收集 manifest.json 的相对路径，或按 hash 找音频文件。
+// 只做文件传输，不解析 JSON——清单的解析/合并交给前端 JS，避免 C++ 引第三方库。
+void ScanPrebuilt(const std::wstring& dir, const std::wstring& base,
+                  std::vector<std::pair<std::wstring, std::wstring>>& out,
+                  const std::string& hash, bool findAudio) {
+    std::wstring pattern = dir + L"\\*";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            std::wstring name(fd.cFileName);
+            if (name == L"." || name == L"..") continue;
+            ScanPrebuilt(dir + L"\\" + name, base, out, hash, findAudio);
+            continue;
+        }
+        std::wstring name(fd.cFileName);
+        std::wstring full = dir + L"\\" + name;
+        if (findAudio) {
+            // 音频文件名有两种：纯 <hash>.mp3，或带序号前缀的 <前缀>_<hash>.mp3
+            // （清单里 file 字段就是「第2590句_f934....mp3」这种）。旧实现只比对
+            // 整个 stem==hash，带前缀的文件永远匹配不到 → 按 hash 取音频 404 →
+            // 朗读降级实时合成（切音色后听起来就是「用了新音色」）。这里改成按
+            // 「stem 结尾是 _<hash>」或「stem 正好是 hash」匹配，确保 hash 是完整 token。
+            std::wstring stem = name;
+            size_t dot = stem.find_last_of(L'.');
+            if (dot != std::wstring::npos) stem = stem.substr(0, dot);
+            std::wstring hw = Utf8ToWide(hash);
+            bool match = (stem == hw);
+            if (!match && stem.size() > hw.size() &&
+                stem.compare(stem.size() - hw.size(), hw.size(), hw) == 0) {
+                wchar_t sep = stem[stem.size() - hw.size() - 1];
+                match = (sep == L'_' || sep == L'-' || sep == L' ');
+            }
+            if (match) {
+                std::wstring rel = full.substr(base.size() + 1);
+                out.push_back(std::make_pair(rel, full));
+                break;
+            }
+        } else if (name == L"manifest.json") {
+            std::wstring rel = full.substr(base.size() + 1);
+            out.push_back(std::make_pair(rel, full));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// 按魔数判断音频 MIME，与 Python 端 sniff_format 保持一致（扩展名可能被写成 .bin）。
+std::string AudioMime(const std::vector<unsigned char>& d) {
+    if (d.size() >= 12 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' &&
+        d[8] == 'W' && d[9] == 'A' && d[10] == 'V' && d[11] == 'E') return "audio/wav";
+    if (d.size() >= 3 && d[0] == 'I' && d[1] == 'D' && d[2] == '3') return "audio/mpeg";
+    if (d.size() >= 2 && d[0] == 0xFF && (d[1] & 0xE0) == 0xE0) return "audio/mpeg";
+    if (d.size() >= 4 && d[0] == 'O' && d[1] == 'g' && d[2] == 'g' && d[3] == 'S') return "audio/ogg";
+    if (d.size() >= 4 && d[0] == 'f' && d[1] == 'L' && d[2] == 'a' && d[3] == 'C') return "audio/flac";
+    return "application/octet-stream";
+}
+
 bool ReadFileBinary(const std::wstring& path, std::vector<unsigned char>& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
@@ -591,6 +649,63 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
             res.body = data;
             return res;
         }
+    }
+
+    // ---- 预合成文件读取（脱离 8766 AI 服务：exe 自带的 8765 永远在）----
+    // C++ 只做文件传输，JSON 解析/清单合并在前端做。
+    std::wstring prebuiltDir = rootDir_ + L"\\tts\\cache\\prebuilt";
+    if (path == "/api/prebuilt/manifests" && req.method == "GET") {
+        std::vector<std::pair<std::wstring, std::wstring>> found;
+        ScanPrebuilt(prebuiltDir, prebuiltDir, found, "", false);
+        std::string json = "{\"ok\":true,\"manifests\":[";
+        for (size_t i = 0; i < found.size(); ++i) {
+            std::vector<unsigned char> data;
+            if (!ReadFileBinary(found[i].second, data)) continue;
+            if (i) json += ",";
+            json += "{\"path\":\"" + JsonEscape(WideToUtf8(found[i].first)) +
+                    "\",\"text\":\"" + JsonEscape(std::string(data.begin(), data.end())) + "\"}";
+        }
+        json += "]}";
+        res.body.assign(json.begin(), json.end());
+        return res;
+    }
+    if (path.rfind("/api/prebuilt/audio", 0) == 0 && req.method == "GET") {
+        std::string h;
+        size_t q = req.path.find('?');
+        if (q != std::string::npos) {
+            std::string qs = req.path.substr(q + 1);
+            size_t p = qs.find("hash=");
+            if (p != std::string::npos) {
+                p += 5;
+                size_t e = qs.find('&', p);
+                h = UrlDecode(e == std::string::npos ? qs.substr(p) : qs.substr(p, e - p));
+            }
+        }
+        h = SafeId(h);
+        if (h.empty()) {
+            res.status = 400;
+            std::string b = "{\"error\":\"缺少 hash\"}";
+            res.body.assign(b.begin(), b.end());
+            return res;
+        }
+        std::vector<std::pair<std::wstring, std::wstring>> found;
+        ScanPrebuilt(prebuiltDir, prebuiltDir, found, h, true);
+        if (found.empty()) {
+            res.status = 404;
+            std::string b = "{\"error\":\"音频不存在\"}";
+            res.body.assign(b.begin(), b.end());
+            return res;
+        }
+        std::vector<unsigned char> data;
+        if (!ReadFileBinary(found[0].second, data)) {
+            res.status = 404;
+            std::string b = "{\"error\":\"音频读取失败\"}";
+            res.body.assign(b.begin(), b.end());
+            return res;
+        }
+        res.contentType = AudioMime(data);
+        res.body = data;
+        return res;
     }
 
     res.status = 404;

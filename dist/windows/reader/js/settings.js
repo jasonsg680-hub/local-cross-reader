@@ -130,7 +130,10 @@ window.Settings = (function () {
     Object.keys(obj || {}).forEach(key => {
       if (!isDeviceKey(key) && Object.prototype.hasOwnProperty.call(obj, key)) current[key] = obj[key];
     });
-    try { localStorage.setItem(TS_KEY, String(Math.max(ts, Date.now()))); } catch (e) { /* ignore */ }
+    // 只能写「远端那次真实修改的时间」，绝不能写当下时间。
+    // 同步动作本身不是用户操作：把它记成新时间，会让一台静置的电脑
+    // 拉一次同步后看起来像刚改过设置，之后设备真正的修改反而被当成旧的覆盖。
+    try { localStorage.setItem(TS_KEY, String(ts || localTs)); } catch (e) { /* ignore */ }
     save();
     // 远端设置覆盖后通知界面刷新勾选框等控件（后台静默同步不会走到这里）
     try { window.dispatchEvent(new CustomEvent('reader-settings-applied')); } catch (e) { /* ignore */ }

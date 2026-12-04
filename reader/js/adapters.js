@@ -391,12 +391,24 @@
   // 与「转简体」显示开关无关。历史 ReadMarks 存的是朗读当时的文本——简体模式下
   // 存简体，切回繁体后显示开关关了，若匹配也跟着用开关判断，简体记录就对不上
   // 恢复成繁体的正文，已读划线整批丢失。匹配必须永远归一到同一写法才稳定。
+  // 文本匹配用的繁简归一：切面板/切章时 setPrebuiltDone 会对清单几千句 + 正文
+  // 每句反复调用，toSimplified 是逐字符字典查找（CPU profile 实测占切换耗时大头，
+  // 单次 ~120ms 长任务的主因）。同样输入结果恒定，缓存后这些重复计算近乎归零。
+  // 与 prebuilt.js 的 normMatch 缓存同理；上限防止长期读过本书后无限增长。
+  const canonCache = new Map();
   function canonForMatch(text) {
-    return window.ZhConvert ? window.ZhConvert.toSimplified(String(text || '')) : String(text || '');
+    const key = String(text == null ? '' : text);
+    const hit = canonCache.get(key);
+    if (hit !== undefined) return hit;
+    const out = window.ZhConvert ? window.ZhConvert.toSimplified(key) : key;
+    if (canonCache.size > 30000) canonCache.clear();
+    canonCache.set(key, out);
+    return out;
   }
 
-  function splitSentences(text) {
-    let source = simplifyText(text).replace(/\s+/g, ' ').trim();
+  // 纯切句：对已规整空白的文本按标点切分，不做繁简转换。
+  // splitSentences 用它分别切简体与原文，两套规则完全一致，逐句对齐。
+  function splitSentencesPlain(source) {
     if (!source) return [];
     // 连续的省略号算一个标点，避免被切成多句
     source = source.replace(/…{2,}/g, '…');
@@ -443,6 +455,20 @@
     if (buffer) {
       if (result.length) result[result.length - 1] += buffer;
       else result.push(buffer);
+    }
+    return result;
+  }
+
+  function splitSentences(text) {
+    const rawSource = String(text == null ? '' : text);
+    const source = simplifyText(text).replace(/\s+/g, ' ').trim();
+    const result = splitSentencesPlain(source);
+    // 开简体模式且文本确实变化时，同步切一遍原文，逐句挂到 raw 数组。
+    // 繁转简是逐字替换，不改变标点/长度，两套切句结果索引一一对应。
+    // 预合成取 raw[i] 合成，避免「乾坤」这类字被转简后读音/字形变化。
+    if (rawSource !== simplifyText(rawSource)) {
+      const raw = splitSentencesPlain(rawSource.replace(/\s+/g, ' ').trim());
+      if (raw.length === result.length) result.raw = raw;
     }
     return result;
   }
@@ -680,8 +706,10 @@
       const p = paragraph.trim();
       if (!p) return;
       const start = units.length;
-      splitSentences(p).forEach(sentence => {
-        units.push({ text: sentence, index: units.length, localIndex: units.length, chapter: chapter });
+      const sentences = splitSentences(p);
+      sentences.forEach((sentence, si) => {
+        units.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+          index: units.length, localIndex: units.length, chapter: chapter });
       });
       tagLegacyUnits(units.slice(start), p);
     });
@@ -708,8 +736,10 @@
     while (walker.nextNode()) nodes.push(walker.currentNode);
     mergeIsolatedSymbols(nodes).forEach(node => {
       const start = units.length;
-      splitSentences(node.nodeValue).forEach(sentence => {
-        units.push({ text: sentence, index: units.length, localIndex: units.length, chapter: chapter });
+      const sentences = splitSentences(node.nodeValue);
+      sentences.forEach((sentence, si) => {
+        units.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+          index: units.length, localIndex: units.length, chapter: chapter });
       });
       tagLegacyUnits(units.slice(start), node.nodeValue);
     });
@@ -965,9 +995,11 @@
       paragraphs.forEach(paragraph => {
         html += '<p>';
         const start = this.units.length;
-        splitSentences(paragraph).forEach(sentence => {
+        const sentences = splitSentences(paragraph);
+        sentences.forEach((sentence, si) => {
           const index = this.units.length;
-          this.units.push({ text: sentence, index, chapter: this.chapterIndex });
+          this.units.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+            index, chapter: this.chapterIndex });
           html += '<span class="tts-unit" data-tts="' + index + '">' + escapeHtml(sentence) + '</span>';
         });
         tagLegacyUnits(this.units.slice(start), paragraph);
@@ -1062,6 +1094,11 @@
     async goToChapter(index) {
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       this.page = 0;
+      // 用户要求（所有格式）：点目录/切章一律从本章开头读，不按章记住上次读到哪。
+      // 滚动模式切章必须先把 viewport 拉回顶部——否则 render() 换了正文但 scrollTop
+      // 仍是上一章的值，点进旧章就直接落在旧位置（MOBI 复现：第2章滚到 1189，
+      // 切走再点回来还是 1189）。整本书的续读位置只在退出时统一记录、重开时恢复。
+      if (this.mode !== 'page' && this.viewport) this.viewport.scrollTop = 0;
       this.render();
     }
 
@@ -1102,6 +1139,39 @@
     }
     getPageCount() { return this.pageCount; }
     getCurrentPage() { return this.page + 1; }
+
+    // 按字符数估算全书页数：TXT/MOBI 滚动模式没有 epub.js 的 locations，
+    // 用每章正文长度换算「等效页」，让滚动模式也能显示全书进度。
+    _chapterLengths() {
+      if (this._chapLens && this._chapLens.length === this.chapters.length) return this._chapLens;
+      const CHARS_PER_PAGE = 700; // 与 EPUB 每 location 约 1200 字的量级相当
+      const lens = (this.chapters || []).map(ch => {
+        const t = (ch && ch.text) || '';
+        return Math.max(1, Math.ceil(t.length / CHARS_PER_PAGE));
+      });
+      this._chapLens = lens;
+      this._bookPageTotal = lens.reduce((a, b) => a + b, 0);
+      return lens;
+    }
+
+    // 统一页码视图：滚动=全书口径（按字数估算），翻页=当前章口径（现成列分页）。
+    getPageView() {
+      if (this.mode === 'page') {
+        return { current: Math.max(1, this.page + 1), total: Math.max(1, this.pageCount), scope: 'chapter' };
+      }
+      const lens = this._chapterLengths();
+      const total = Math.max(1, this._bookPageTotal || 1);
+      // 本章滚动比例：viewport 已滚距离 / 可滚距离
+      let ratio = 0;
+      if (this.viewport) {
+        const max = Math.max(1, this.viewport.scrollHeight - this.viewport.clientHeight);
+        ratio = Math.max(0, Math.min(1, (this.viewport.scrollTop || 0) / max));
+      }
+      let before = 0;
+      for (let i = 0; i < this.chapterIndex && i < lens.length; i++) before += lens[i];
+      const cur = Math.max(1, Math.min(total, Math.round(before + ratio * (lens[this.chapterIndex] || 1))));
+      return { current: cur, total: total, scope: 'book' };
+    }
 
     async getUnits() { return this.units; }
 
@@ -1255,6 +1325,9 @@
           if (this.destroyed) return;
           this.pageCount = Math.max(1, this.book.locations.length());
           this._locationsReady = true;
+          // 按 CFI 里的 spine 序号统计每个 spine 占多少个 location（=该 spine 多少页），
+          // 供翻页模式显示「本章第几页/共几页」。location CFI 形如 /6/N[...]，N=spine*2+2。
+          try { this._computeChapterPages(); } catch (e) { /* ignore */ }
           // 打开时先用章节数占位，真实页数要等 locations 生成完；生成后重算并重刷显示，
           // 否则顶栏会一直停在「1/章数」，看着像页码判定错了。
           try { this.syncChapter(); } catch (e) { /* ignore */ }
@@ -1273,6 +1346,9 @@
         try {
           this._fitObserver = new ResizeObserver(() => {
             if (!this.viewport || !this.viewport.clientWidth) return;
+            // 拖动窗口边缘期间冻结：window.resize 的防抖会在松手后统一重排一次。
+            // 这里若也跟着每帧重排，正文会反复跳、闪得厉害。
+            if (window.__readerResizing) return;
             // 统一走 handleResize：和 window.resize 防抖合并成一次，
             // 两处各做一遍捕获/恢复会互相冲掉，第二次把位置钉回章首。
             this.handleResize();
@@ -1686,7 +1762,7 @@
         const parent = node.parentNode;
         const inLink = parent && parent.closest && parent.closest('a');
         const unitStart = this.units.length;
-        sentences.forEach(sentence => {
+        sentences.forEach((sentence, si) => {
           const span = doc.createElement('span');
           span.className = 'tts-unit';
           span.setAttribute('data-tts', String(this.units.length));
@@ -1697,7 +1773,8 @@
           // findUnitByText 兜底掩盖，一旦繁简切换/异体字让文本匹配失败，就退回
           // byIndex 定位到上一句，表现为「标这句却读上一句」。TXT 的路径本来就是
           // index=length，这里对齐它。
-          this.units.push({ text: sentence, index: this.units.length, chapter: this.chapterIndex });
+          this.units.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+            index: this.units.length, chapter: this.chapterIndex });
           fragment.appendChild(span);
         });
         tagLegacyUnits(this.units.slice(unitStart), node.nodeValue);
@@ -1775,6 +1852,16 @@
       tryApply();
     }
 
+    // 任意 href → spine 序号。目录 href 和 spine href 的 OPF 前缀常不同，
+    // 精确匹配失败时按路径尾部双向比对（和 _chapterForHref 原来一套规则）。
+    _spineIndexOfHref(href) {
+      const base = normalizeEpubHref(href || '').split('#')[0];
+      if (!base || !this._spineHrefs) return -1;
+      let si = this._spineHrefs.indexOf(base);
+      if (si < 0) si = this._spineHrefs.findIndex(h => h === base || h.endsWith('/' + base) || base.endsWith('/' + h));
+      return si;
+    }
+
     // 把任意 spine href 映射到所属目录章节号。目录项往往只指向一章的第一个
     // XHTML，章内后续页（例如「导论」的 story_2-14）在目录里没有入口：用精确
     // href 匹配会 found=-1，syncChapter 就不改章节号，而恢复位置过程中一次
@@ -1782,10 +1869,8 @@
     // 记录——表现就是「章节第二页重开后已读黄标和绿线都没有」。
     // 用 spine 顺序归章：本章起点 ≤ 该页 < 下一章起点，章内任意页都能归到正确章。
     _chapterForHref(href) {
-      const base = normalizeEpubHref(href || '').split('#')[0];
-      if (!base || !this._spineHrefs || !this._chapterSpine) return -1;
-      let si = this._spineHrefs.indexOf(base);
-      if (si < 0) si = this._spineHrefs.findIndex(h => h === base || h.endsWith('/' + base) || base.endsWith('/' + h));
+      if (!this._spineHrefs || !this._chapterSpine) return -1;
+      const si = this._spineIndexOfHref(href);
       if (si < 0) return -1;
       // 找最后一个起点 ≤ si 的目录章
       let found = -1;
@@ -2006,6 +2091,15 @@
           if (s && s.el && s.max > 0) {
             let handled = false;
             if (anchor) handled = this._applyAnchorSync(anchor);
+            // 跨端跟随（alignTop）只认句子锚点：对方的 scrollTop/ratio 是另一套
+            // 宽度的像素，套过来必然第一行差好几行。找不到锚点宁可不动，
+            // 也不要用错误像素把位置拉偏。
+            if (!handled && location.alignTop) {
+              stableSince = 0;
+              lastTop = null;
+              requestAnimationFrame(tick);
+              return;
+            }
             if (!handled && typeof location.scrollTop === 'number' && location.scrollTop <= s.max) {
               const want = Math.round(location.scrollTop);
               if (Math.abs(s.el.scrollTop - want) > 1) this._setScrollProgrammatic(s.el, want);
@@ -2220,6 +2314,13 @@
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       const href = this.chapters[this.chapterIndex].href;
       await this.safeDisplayHref(href);
+      // 用户要求（所有格式）：点目录/切章从本章开头读，不按章记住位置。
+      // epub.js display 新 spine 通常会回到章首，但滚动容器的 scrollTop 有时会残留，
+      // 这里显式归零（restoreLocation 走 display(cfi) 不经此处，整本书续读位置不受影响）。
+      if (this.mode === 'scroll') {
+        const s = this._scrollState();
+        if (s && s.el) this._setScrollProgrammatic(s.el, 0);
+      }
     }
 
     // 滚动模式参考 Koodo Reader：整章撑满 iframe，由外层 .epub-container 承载滚动；
@@ -2280,12 +2381,19 @@
         if (self.mode === 'scroll' && !inResizeGuard) self.rememberScroll(true);
       }, 120);
     }
+    // 滚动模式「下一页」：一次走完整一屏，并按整屏边界对齐。
+    // 旧实现用「一屏减 50px」+ Math.round，既留下 50px 重复行，又可能只挪半屏，
+    // 用户描述为「没有走到下一整页」。返回 false 表示本章剩下的内容不足半屏，
+    // 由上层直接跨到下一章（用户要求「只有一页就去下一章」）。
     scrollByPages(dir) {
       const s = this._scrollState();
       if (!s.el || s.max <= 2) return false;
-      const step = Math.max(80, (s.client || 400) - 50);
-      const currentPage = Math.round(s.top / step);
-      const target = Math.min(s.max, Math.max(0, (currentPage + dir) * step));
+      const client = Math.max(80, s.client || 400);
+      const remaining = dir > 0 ? (s.max - s.top) : s.top;
+      if (remaining < client * 0.5) return false;
+      const target = dir > 0
+        ? Math.min(s.max, (Math.floor(s.top / client + 1e-6) + 1) * client)
+        : Math.max(0, (Math.ceil(s.top / client - 1e-6) - 1) * client);
       this._setScrollTop(s.el, target);
       return true;
     }
@@ -2320,9 +2428,88 @@
     getCurrentPage() {
       if (this.mode !== 'page') {
         const info = this._scrollPageInfo();
-        if (info) return Math.max(1, (this._scrollBasePage != null ? this._scrollBasePage : this.page) + info.page);
+        if (info) {
+          // 滚动模式全书页码只能用 locations 这一把尺子：
+          // 以前是「章首 location + 当前 spine 的像素屏数」，同一章在手机上屏数
+          // 远多于 location 数，滚到第 18 章 80/103，跨到下一章又跳回 71/103。
+          // 现在按当前 spine 在 locations 里的起点 + 滚动比例 × 该 spine 的
+          // location 页数换算，全程单调，且和翻页模式的 location 口径一致。
+          if (this._locationsReady && this._spineLocCounts && this._spineLocStarts) {
+            let href = this.currentHref;
+            if (!href && this.rendition && this.rendition.currentLocation) {
+              const loc = this.rendition.currentLocation();
+              href = loc && loc.start && loc.start.href;
+            }
+            const sp = this._spineIndexOfHref(href);
+            if (sp >= 0) {
+              const cnt = Math.max(1, this._spineLocCounts[sp] || 0);
+              const start = this._spineLocStarts[sp] || 0;
+              const ratio = info.state.max > 0
+                ? Math.max(0, Math.min(1, info.state.top / info.state.max)) : 0;
+              const page = start + Math.max(1, Math.round(ratio * cnt));
+              return Math.max(1, Math.min(this.pageCount, page));
+            }
+          }
+          // locations 还没生成时退回旧口径，保证打开瞬间页码也能动。
+          return Math.max(1, (this._scrollBasePage != null ? this._scrollBasePage : this.page) + info.page);
+        }
       }
       return this.page + 1;
+    }
+
+    // 按 CFI 统计每个 spine 占的 location 数，换算成每一章的 [全局起始页, 页数]。
+    // location CFI 形如 epubcfi(/6/N[...])，N = spine 序号*2 + 4。
+    _computeChapterPages() {
+      const raw = (this.book.locations && this.book.locations._locations) || [];
+      const counts = Object.create(null);
+      raw.forEach(c => {
+        const m = String(c).match(/\/6\/(\d+)/);
+        if (!m) return;
+        const sp = Math.floor((parseInt(m[1], 10) - 4) / 2);
+        if (sp >= 0) counts[sp] = (counts[sp] || 0) + 1;
+      });
+      // 先算出每个 spine 的全局起始 location（累计前面的页数）
+      const spineStart = Object.create(null);
+      let acc = 0;
+      const maxSpine = ((this.book.spine && this.book.spine.spineItems.length) || 0);
+      for (let s = 0; s < maxSpine; s++) {
+        spineStart[s] = acc;
+        acc += counts[s] || 0;
+      }
+      // 滚动模式也要用同一把尺子：保存每个 spine 的 location 起点和页数，
+      // 不能把「像素屏数」加到 location 起点上（会越滚越靠后，跨章再倒退）。
+      this._spineLocCounts = counts;
+      this._spineLocStarts = spineStart;
+      this._spineLocMax = maxSpine;
+      // 章节 → spine → 页区间（一章可跨多个 spine）
+      this._chapterPages = (this.chapters || []).map((ch, i) => {
+        const sp = this._chapterSpine ? this._chapterSpine[i] : -1;
+        const start = sp >= 0 ? (spineStart[sp] || 0) : 0;
+        let pages = 0;
+        // 本章覆盖从该 spine 到下一章 spine 之前的所有 spine
+        let nextSp = maxSpine;
+        for (let j = i + 1; j < (this.chapters || []).length; j++) {
+          const ns = this._chapterSpine ? this._chapterSpine[j] : -1;
+          if (ns > sp) { nextSp = ns; break; }
+        }
+        for (let s = sp; s < nextSp && s < maxSpine; s++) pages += counts[s] || 0;
+        return { start: start, pages: Math.max(1, pages) };
+      });
+    }
+
+    // 统一页码视图：滚动=全书口径，翻页=当前章口径。
+    getPageView() {
+      const globalCur = Math.max(1, this.getCurrentPage());
+      const globalTotal = Math.max(1, this.pageCount);
+      if (this.mode === 'page' && this._chapterPages && this._chapterPages.length) {
+        const cp = this._chapterPages[this.chapterIndex];
+        if (cp) {
+          const g = this.page; // 0-based 全局 location
+          const inChapter = Math.max(1, Math.min(cp.pages, g - cp.start + 1));
+          return { current: inChapter, total: cp.pages, scope: 'chapter' };
+        }
+      }
+      return { current: globalCur, total: globalTotal, scope: 'book' };
     }
 
     async getUnits() {
@@ -2833,8 +3020,10 @@
         // 朗读顺序严格「从上到下、从左到右」，不会先读下面再回头读标题。
         const text = pdfTextInReadingOrder(content);
         this.pageText = text;
-        this.units = splitSentences(text).map((sentence, index) => ({
-          text: sentence, index, chapter: number - 1, page: number
+        const sentences = splitSentences(text);
+        this.units = sentences.map((sentence, index) => ({
+          text: sentence, rawText: sentences.raw && sentences.raw[index],
+          index, chapter: number - 1, page: number
         }));
         tagLegacyUnits(this.units, text);
         applyPrebuiltDone(target);
@@ -2882,6 +3071,10 @@
       });
       return best;
     }
+    // PDF 没有「章」概念（每页即一章），两种模式都显示当前页/全书页数。
+    getPageView() {
+      return { current: Math.max(1, this.getCurrentPage()), total: Math.max(1, this.pageCount), scope: 'book' };
+    }
 
     async ensureAllUnits() {
       if (this.allUnits) return this.allUnits;
@@ -2891,8 +3084,10 @@
         const content = await page.getTextContent();
         const text = pdfTextInReadingOrder(content);
         const start = result.length;
-        splitSentences(text).forEach(sentence => {
-          result.push({ text: sentence, index: result.length, chapter: n - 1, page: n });
+        const sentences = splitSentences(text);
+        sentences.forEach((sentence, si) => {
+          result.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+            index: result.length, chapter: n - 1, page: n });
         });
         tagLegacyUnits(result.slice(start), text);
       }
@@ -3193,12 +3388,13 @@
         if (!sentences.length) return;
         const frag = document.createDocumentFragment();
         const unitStart = this.units.length;
-        sentences.forEach(sentence => {
+        sentences.forEach((sentence, si) => {
           const span = document.createElement('span');
           span.className = 'tts-unit';
           span.setAttribute('data-tts', String(this.units.length));
           span.textContent = sentence;
-          this.units.push({ text: sentence, index: this.units.length, chapter: this.chapterIndex });
+          this.units.push({ text: sentence, rawText: sentences.raw && sentences.raw[si],
+            index: this.units.length, chapter: this.chapterIndex });
           frag.appendChild(span);
         });
         tagLegacyUnits(this.units.slice(unitStart), node.nodeValue);

@@ -427,6 +427,8 @@ HTML = r"""<!doctype html>
 <title>模型下载管理器</title>
 <style>
 *{box-sizing:border-box}
+html,body{scrollbar-width:none;-ms-overflow-style:none}
+html::-webkit-scrollbar,body::-webkit-scrollbar,*::-webkit-scrollbar{display:none;width:0;height:0}
 body{margin:0;background:#14161a;color:#fff;font-family:"Microsoft YaHei",system-ui,sans-serif;padding:24px}
 .wrap{max-width:900px;margin:0 auto}
 .box{background:#1e2127;border:1px solid #343a44;border-radius:12px;padding:22px;margin-bottom:18px}

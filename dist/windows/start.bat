@@ -2,7 +2,7 @@
 chcp 936 >nul
 cd /d "%~dp0"
 set "TTS_LOG=%~dp0tts\server.log"
-echo [%DATE% %TIME%] Starting reader and local speech service (8766 / 9880) >> "%TTS_LOG%" 2>nul
+echo [%DATE% %TIME%] Starting reader and local speech service (8766; GPT models load on first use) >> "%TTS_LOG%" 2>nul
 
 REM Start speech services hidden via VBS; they run as normal processes and survive after this window closes.
 wscript //nologo "%~dp0service.vbs"

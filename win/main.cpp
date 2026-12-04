@@ -14,11 +14,13 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <thread>
 
 using Microsoft::WRL::Callback;
 
 static const UINT WM_TTS_DONE = WM_APP + 1;
 static const UINT WM_TTS_VOICES = WM_APP + 2;
+static const UINT WM_MODEL_READY = WM_APP + 3;
 
 static HWND g_hwnd = nullptr;
 static ICoreWebView2Controller* g_controller = nullptr;
@@ -225,17 +227,37 @@ bool IsPortListening(unsigned short port) {
     return ok;
 }
 
+// 从 exe 所在目录向上逐级查找相对路径（模型下载脚本、便携 Python 都在真正的项目根，
+// 而 exe 运行在 dist/windows 下，直接用 FindProjectRoot() 的结果找不到它们）。
+std::wstring FindUpward(const std::wstring& startDir, const std::wstring& rel, int maxLevels = 6) {
+    std::wstring dir = startDir;
+    for (int i = 0; i < maxLevels; ++i) {
+        std::wstring p = dir + L"\\" + rel;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+        size_t slash = dir.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) break;
+        if (slash == 2 && dir.size() == 3) break;  // 到盘符根
+        dir = dir.substr(0, slash);
+    }
+    return L"";
+}
+
+std::wstring ExeDir() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring dir(path);
+    size_t slash = dir.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? dir : dir.substr(0, slash);
+}
+
 std::wstring FindPythonw() {
     // 让别人电脑零依赖：首选项目自带的便携 Python（含 sherpa-onnx 等全部依赖）。
-    std::wstring proj = FindProjectRoot();
-    const wchar_t* bundled[] = {
-        L"\\runtime_portable\\Python\\pythonw.exe",
-        L"\\runtime\\pythonw.exe"
-    };
-    for (const wchar_t* c : bundled) {
-        std::wstring p = proj + c;
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
-    }
+    // 便携 Python 位于真正的项目根 runtime_portable\Python，exe 在 dist\windows 下，
+    // 因此从 exe 目录逐级向上找，而不是只看 FindProjectRoot() 那一层。
+    std::wstring p = FindUpward(ExeDir(), L"runtime_portable\\Python\\pythonw.exe");
+    if (!p.empty()) return p;
+    p = FindUpward(ExeDir(), L"runtime\\pythonw.exe");
+    if (!p.empty()) return p;
     // 回退：已装 sherpa-onnx 的 WorkBuddy Python，再回退 PATH 上的系统 Python。
     wchar_t profile[MAX_PATH] = {};
     DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
@@ -279,6 +301,55 @@ void EnsureTtsServer(const std::wstring& root) {
     if (pi.hThread) CloseHandle(pi.hThread);
 }
 
+// 模型下载器：exe 直接双击时也能按需拉起本地 9897 服务（pythonw 无窗口），
+// 之后在后台轮询端口，就绪后通知页面把下载管理器嵌进阅读器。
+void EnsureModelManager() {
+    if (IsPortListening(9897)) {
+        PostToPage("{\"type\":\"model-manager-ready\"}");
+        return;
+    }
+    std::wstring script = FindUpward(ExeDir(), L"模型下载\\下载管理器.py");
+    if (script.empty()) {
+        PostToPage("{\"type\":\"model-manager-error\",\"message\":\"找不到模型下载器脚本（模型下载\\\\下载管理器.py）\"}");
+        return;
+    }
+    std::wstring py = FindPythonw();
+    if (py.empty()) {
+        PostToPage("{\"type\":\"model-manager-error\",\"message\":\"找不到 Python 运行环境\"}");
+        return;
+    }
+    std::wstring cmd = L"\"" + py + L"\" \"" + script + L"\"";
+    std::vector<wchar_t> buffer(cmd.begin(), cmd.end());
+    buffer.push_back(L'\0');
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    size_t slash = script.find_last_of(L"\\/");
+    std::wstring workDir = slash == std::wstring::npos ? L"" : script.substr(0, slash);
+    BOOL started = CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW, nullptr,
+                                  workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (!started) {
+        PostToPage("{\"type\":\"model-manager-error\",\"message\":\"模型下载服务启动失败\"}");
+        return;
+    }
+    // 后台等端口起来（最多约 15 秒），不阻塞 UI 线程。
+    std::thread([]() {
+        for (int i = 0; i < 60; ++i) {
+            if (IsPortListening(9897)) {
+                PostMessage(g_hwnd, WM_MODEL_READY, 0, 0);
+                return;
+            }
+            Sleep(250);
+        }
+        PostMessage(g_hwnd, WM_MODEL_READY, 1, 0);  // wParam=1 表示超时失败
+    }).detach();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_SIZE:
@@ -307,6 +378,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
+
+    case WM_MODEL_READY:
+        if (wParam) {
+            PostToPage("{\"type\":\"model-manager-error\",\"message\":\"服务启动超时，请检查 9897 端口是否被占用\"}");
+        } else {
+            PostToPage("{\"type\":\"model-manager-ready\"}");
+        }
+        return 0;
 
     case WM_CLOSE:
         PostToPage("{\"type\":\"app-exit\"}");
@@ -415,6 +494,8 @@ void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
                              SWP_SHOWWINDOW | SWP_FRAMECHANGED);
             }
         }
+    } else if (type == "open-model-manager") {
+        EnsureModelManager();
     } else if (type == "tts-list-voices") {
         auto voices = SapiVoice::ListVoices();
         std::string json = "{\"type\":\"tts-voices\",\"voices\":[";

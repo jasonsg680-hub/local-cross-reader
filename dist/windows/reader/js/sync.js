@@ -224,11 +224,64 @@ window.Sync = (function () {
     return book;
   }
 
+  // 后台合并时发现「远端当前书的位置比本机新」，先记下来交给 app 决定要不要跟随。
+  // 这里只记录、不跳页：是否正读到一半由 app 判断。手动拉取不自动跟随。
+  let remoteAdvances = [];
+  function takeRemoteAdvances() {
+    const list = remoteAdvances;
+    remoteAdvances = [];
+    return list;
+  }
+  function progressKey(p) {
+    if (!p) return '';
+    return JSON.stringify([
+      p.chapter, p.page, p.cfi, p.href, p.scrollTop,
+      Math.round(Number(p.ratio || 0) * 1000)
+    ]);
+  }
+
   async function pullState(opts) {
     opts = opts || {};
     const data = await request('/api/state');
     if (data.state) {
-      const state = data.state;
+      let state = data.state;
+      // 判断谁赢只看「最后一次真实操作的时间」，同步心跳本身不算操作。
+      // 唯一的例外是刚打开书的恢复窗口：EPUB 重排期间 scrollTop 会被浏览器先清 0，
+      // 这十几秒内写出的进度是假的，不能让远端假快照把它冲掉。窗口过后一律按
+      // 操作时间比较——电脑静置只发心跳不会冒充新操作，手机后动就该听手机；
+      // 反过来手机静置、电脑后动，也会被正确应用。
+      const protectCurrent = !!(opts.localFirst && window.readerStartupGuard && window.readerStartupGuard());
+      let protectId = null;
+      if (protectCurrent) {
+        try {
+          protectId = (window.readerCurrentBookId && window.readerCurrentBookId()) ||
+            localStorage.getItem(LAST_BOOK_KEY) || null;
+        } catch (e) { /* ignore */ }
+      }
+      if (protectId) {
+        const clone = Object.assign({}, state);
+        ['progress', 'bookSettings', 'readmarks'].forEach(key => {
+          if (state[key] && typeof state[key] === 'object') {
+            clone[key] = Object.assign({}, state[key]);
+            delete clone[key][protectId];
+          }
+        });
+        if (Array.isArray(state.history)) {
+          clone.history = state.history.filter(item => !item || item.bookId !== protectId);
+        }
+        state = clone;
+      }
+      // 自动同步里记录远端「当前书」的位置；合并本身照旧按 updatedAt 取新。
+      // 不在这里比较「远端是否比本地新」：pull 合并后本地就等于远端，下次同步
+      // 再比就相等、不再记录，视图若还没跟随就永远错过了。交给 app 端拿
+      // 远端位置和「眼前正文的实际位置」比，决定是否跟随。
+      if (opts.quiet && !protectCurrent && window.readerCurrentBookId) {
+        const curId = window.readerCurrentBookId();
+        const remote = curId && state.progress && state.progress[curId];
+        if (remote) {
+          remoteAdvances.push({ bookId: curId, location: remote, at: stamp(remote) });
+        }
+      }
       Bookmarks.importAll({
         bookmarks: state.bookmarks || {},
         progress: state.progress || {},
@@ -240,16 +293,17 @@ window.Sync = (function () {
       // 后台静默同步也要应用（否则另一端的屏蔽在本次会话里不生效）。
       if (state.infoBlocks && window.InfoBlocks) {
         const blocksChanged = window.InfoBlocks.importAll(state.infoBlocks);
-        if (blocksChanged && !opts.quiet && window.readerInfoBlocksImported) window.readerInfoBlocksImported();
+        if (blocksChanged && !opts.quiet && !opts.localFirst && window.readerInfoBlocksImported) window.readerInfoBlocksImported();
       }
       // 每本书的独立外观设置（按页/滚动分开）随 state 同步，逐本按时间戳合并。
       if (state.bookSettings && window.BookSettings) {
         const changed = BookSettings.importAll(state.bookSettings);
-        if (changed && !opts.quiet && window.readerApplyBookSettings) window.readerApplyBookSettings();
+        // 启动/后台同步时只合并数据，不重排正文（刚恢复的滚动锚点会被重排冲掉）。
+        if (changed && !protectCurrent && !opts.quiet && window.readerApplyBookSettings) window.readerApplyBookSettings();
       }
-      // 后台定时同步时跳过「主题/字号/上次打开的书」这类会让眼前界面跳变的项目；
-      // 手动拉取和启动时同步仍然全部应用。
-      if (!opts.quiet) {
+      // 后台定时同步跳过会让眼前界面跳变的项目；启动时同样跳过，保证先按本机
+      // 的位置/排版把书打开。只有用户手动拉取才全量应用远端设置和上次打开的书。
+      if (!opts.quiet && !opts.localFirst) {
         if (state.settings && Object.keys(state.settings).length) {
           Settings.applyRemote(state.settings, state.settingsUpdatedAt);
         }
@@ -386,6 +440,6 @@ window.Sync = (function () {
   return {
     base, ping, info: ping, listRemote, uploadBook, uploadAll,
     downloadBook, deleteRemoteBook, migrateLegacyIds, pullState, pushState, postMeta, syncNow,
-    syncBooksToServer, syncBooksFromServer, replaceLegacyRefs
+    syncBooksToServer, syncBooksFromServer, replaceLegacyRefs, takeRemoteAdvances
   };
 })();

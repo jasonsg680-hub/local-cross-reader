@@ -1,9 +1,27 @@
 (function () {
+  // 启动后 EPUB 恢复锚点的重排窗口：这十几秒里浏览器会先把 scrollTop 清 0，
+  // 此时同步进来的远端进度若被当成真实操作，会把假 0 写成最后位置。
+  // 窗口外一律按「最后真实操作时间」判断谁赢，不再额外偏袒本机。
+  const appBootAt = Date.now();
   const $ = selector => document.querySelector(selector);
   const $$ = selector => Array.from(document.querySelectorAll(selector));
 
   let currentBook = null;   // { id, name, type, size, data }
   let adapter = null;
+  // 预合成章节表/进度/绿线会各自遍历全书取朗读单元（EPUB 每章要解析多个 spine
+  // 文件，实测进面板时调用 135 次）。同书同章的结果在此复用，换书清空。
+  let chapterUnitsCache = new Map();
+  function getChapterUnits(index) {
+    if (!adapter || !adapter.getUnitsForChapter) return Promise.resolve([]);
+    const key = String((currentBook && currentBook.id) || '') + '|' + index;
+    if (chapterUnitsCache.has(key)) return chapterUnitsCache.get(key);
+    let p;
+    try { p = Promise.resolve(adapter.getUnitsForChapter(index)); }
+    catch (e) { p = Promise.resolve([]); }
+    p = p.catch(() => []);
+    chapterUnitsCache.set(key, p);
+    return p;
+  }
   let currentUnits = [];    // 当前章节的朗读单元，供书内搜索定位
   let ttsQueue = null;      // 朗读队列：当前章 + 下一章（勾选只读当前章时仅当前章）
   let autoContinue = true;  // 读完自动进入下一章
@@ -14,7 +32,15 @@
   let syncing = false;
   let autoSyncTimer = null;
   let autoSyncPaused = false;  // 仅用户翻页时暂缓拉取；朗读进度写入不暂停同步
+  // 自动跟随远端进度：只有本机「停手」一段时间才跟随，正在翻页/朗读时不打断。
+  // 两端都按这条规则走，谁最后真实动过就以谁为准，静置的一端自动跟过去。
+  const REMOTE_FOLLOW_IDLE_MS = 10000;
+  let lastLocalActionAt = Date.now();
+  let followingRemote = false;
   let remotePrebuiltActive = false;  // 手机远程让电脑合成的任务：切后台不取消，回来自动下载
+  let remotePrebuiltBookId = '';     // 远程任务归属的书：切到别的书后进度仍按这本书查
+  let remotePrebuiltBookName = '';
+  let localPrebuiltBackground = false; // 电脑本机发起的预合成也常驻：最小化/切后台只停轮询，不取消任务
   let prebuiltVoicesCache = null;    // 从电脑 /prebuilt/config 读到的音色/模型列表
 
   // 本次打开后的所有提示集中进右上角信息栏，不再弹浮层打断阅读。
@@ -344,6 +370,42 @@
     if (infoMessages.length > 200) infoMessages.shift();
     infoUnread += 1;
     renderInfoCenter();
+  }
+
+  // ---- 语音模型下载器（软件内嵌界面，仅 Windows 壳可用）----
+  function showModelManager() {
+    const ov = $('#model-manager-overlay');
+    if (!ov) return;
+    ov.classList.remove('hidden');
+  }
+  function hideModelManager() {
+    const ov = $('#model-manager-overlay');
+    if (!ov) return;
+    ov.classList.add('hidden');
+    // 关闭时把 iframe 指向空白，避免本地 9897 服务被关后留下错误页。
+    const frame = $('#mm-frame');
+    if (frame) frame.src = 'about:blank';
+  }
+  function handleModelManagerMessage(data) {
+    if (!data || !data.type) return false;
+    if (data.type === 'model-manager-ready') {
+      const frame = $('#mm-frame');
+      const hint = $('#mm-hint');
+      const status = $('#model-manager-status');
+      if (frame) frame.src = 'http://127.0.0.1:9897/?t=' + Date.now();
+      if (hint) { hint.textContent = '在这里下载模型、检查是否装好；可暂停/继续/取消任务。'; hint.classList.remove('error'); }
+      if (status) status.textContent = '运行中';
+      return true;
+    }
+    if (data.type === 'model-manager-error') {
+      const hint = $('#mm-hint');
+      const status = $('#model-manager-status');
+      if (hint) { hint.textContent = '模型下载服务启动失败：' + (data.message || '未知原因') + '。可双击项目根目录「部署模型.bat」重试。'; hint.classList.add('error'); }
+      if (status) status.textContent = '启动失败';
+      toast('模型下载服务启动失败：' + (data.message || '未知原因'));
+      return true;
+    }
+    return false;
   }
 
   function bindInfoCenter() {
@@ -836,6 +898,7 @@
     TTS.stop();
     releaseLookAnchor();
     if (adapter) adapter.destroy();
+    chapterUnitsCache.clear();
     currentBook = book;
     adapter = ReadAdapters.create(book, book.data);
     await adapter.init();
@@ -849,8 +912,15 @@
     // transform 若残留，EPUB 的 .epub-container 会被旧的多列布局切成一条条窄栏，
     // 看起来就是正文只显示几个字、像被切页。
     content.style.cssText = '';
-    adapter.mount(content);
     $('#book-title').textContent = book.name;
+    // 手机端必须先切到阅读页，再 mount/排版。以前在书架面板里（#reader=display:none）
+    // 创建 epub.js rendition，viewport 高宽是 0，iframe 会定成 0×0；切回阅读页后
+    // 正文一直空白，必须点下一章触发 display 才出现。
+    if (isMobileUi()) {
+      mobileShow('reader');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    adapter.mount(content);
     renderToc();
     renderBookmarks();
     // 先恢复位置再同步朗读单元：EPUB/TXT 恢复章节时会重绘正文并重建单元
@@ -956,11 +1026,27 @@
     const hasPrevChapter = adapter.chapterIndex > 0;
     const atEnd = adapter.isAtEnd && adapter.isAtEnd();
     const atStart = adapter.isAtStart && adapter.isAtStart();
-    // EPUB 滚动模式：目录项常只指向一章的标题页，正文在无目录项的后续 spine 文件里。
+    // EPUB 滚动模式：下一页按「一整屏」前进，不再只挪半屏或几十像素。
+    // 本章剩余内容不足半屏时（相当于只有一页），按物理 spine 跨到下一章的正文，
+    // syncChapter 会按真实 href 同步章号，不会把无目录项的正文页整段跳过。
+    if (Settings.get().mode !== 'page' && currentBook && currentBook.type === 'epub' &&
+        adapter.scrollByPages) {
+      if (adapter.scrollByPages(dir)) { updateLocation(); return; }
+      chapterTurning = true;
+      try {
+        const moved = await adapter.advanceSection(dir);
+        if (moved) {
+          TTS.stop();
+          updateLocation();
+          // 朗读单元重建放到后台，不阻塞翻页响应（EPUB 遍历 iframe 较慢）。
+          Promise.resolve(refreshTtsUnits()).catch(() => {});
+        }
+      } finally { chapterTurning = false; }
+      return;
+    }
+    // 其它格式滚动模式：目录项常只指向一章的标题页，正文在无目录项的后续 spine 文件里。
     // 跨页必须按物理 spine 推进（rendition.next/prev），不能按目录章跳，否则标题页
     // 一滚到底就跳到下一章、把整段正文跳过（用户描述「滚着滚着跳章、往上滚回上一章」）。
-    // syncChapter 会按真实 href 同步章号：正文页沿用当前章号，遇到下一个有目录项的
-    // 标题页才更新，实现「本章内连续滚动」。
     if (Settings.get().mode !== 'page' && adapter.advanceSection &&
         ((dir > 0 && atEnd) || (dir < 0 && atStart))) {
       chapterTurning = true;
@@ -1045,11 +1131,15 @@
     const label = isPdf
       ? '第 ' + (adapter.chapterIndex + 1) + ' 页'
       : '第 ' + (adapter.chapterIndex + 1) + ' 章';
-    $('#location-label').textContent = label + ' · ' + adapter.getCurrentPage() + '/' + adapter.getPageCount() + ' 页';
+    // 页码口径按模式统一：滚动=全书页数，翻页=当前章页数（见各适配器 getPageView）。
+    const pv = (adapter.getPageView && adapter.getPageView()) ||
+      { current: adapter.getCurrentPage(), total: adapter.getPageCount(), scope: 'book' };
+    const pageText = pv.current + '/' + pv.total + ' 页' + (pv.scope === 'chapter' ? '（本章）' : '');
+    $('#location-label').textContent = label + ' · ' + pageText;
     $('#footer-left').textContent = label;
     $('#footer-right').textContent = Settings.get().mode === 'page'
-      ? '第 ' + adapter.getCurrentPage() + ' / ' + adapter.getPageCount() + ' 页'
-      : '滚动阅读 · ' + label + ' / 共 ' + adapter.chapters.length + (isPdf ? ' 页' : ' 章');
+      ? '第 ' + pageText
+      : '滚动阅读 · ' + pageText + ' / 共 ' + adapter.chapters.length + (isPdf ? ' 页' : ' 章');
     syncTocActive();
     updateCustomScrollbar();
   }
@@ -1063,7 +1153,7 @@
   window.readerOnScroll = () => {
     updateCustomScrollbar();
     if (!adapter || Settings.get().mode !== 'scroll') return;
-    // 用户真的在滚（不是程序恢复）就立刻解除保护，让实时保存生效。
+    // 用户真的在滚（不是程序恢复）才算本机活动、解除保护。
     if (!adapter._settingScroll) restoringGuardUntil = 0;
     if (adapter.rememberScroll) adapter.rememberScroll();
     updateLocation();
@@ -1166,11 +1256,27 @@
 
   // fromTts=true 表示只是朗读完一句写进度：不能暂停后台同步，
   // 否则连续朗读时每句都把暂停状态续上 2 秒，手机永远等不到电脑的更新。
+  // 只有用户真实翻页/朗读才算「本机活动」。同步合并、位置恢复、锚点校正
+  // 引起的 scheduleSave 不能暂停同步，否则静置的一端永远等不到自动跟随。
+  function markUserAction() { lastLocalActionAt = Date.now(); }
+
   function scheduleSave(fromTts) {
-    if (!fromTts) {
+    // 只有用户刚翻页/交互才暂停后台同步 2 秒（防拉取打断眼前阅读）。
+    // 同步合并、位置恢复引起的保存不暂停，否则 savePauseTimer 被反复重置，
+    // autoSyncPaused 长期为 true，后台同步和自动跟随全部停摆。
+    const userJustActed = Date.now() - lastLocalActionAt < 800;
+    if (!fromTts && userJustActed) {
       autoSyncPaused = true;
       clearTimeout(savePauseTimer);
-    } else if (saveTimer) {
+      // 恢复定时器必须在这里就排好，不能等 saveTimer 里再排：打开书的重排保护期
+      // 或 adapter 为空时 saveTimer 会提前 return，autoSyncPaused 就永远卡在 true，
+      // 后台同步和自动跟随全部停摆（手机动了电脑不跟）。
+      savePauseTimer = setTimeout(() => {
+        savePauseTimer = null;
+        autoSyncPaused = false;
+        backgroundSync();
+      }, 2000);
+    } else if (fromTts && saveTimer) {
       // 用户翻页的保存已在路上，它 500ms 后会读取最新位置，朗读进度交给它一起写。
       return;
     }
@@ -1194,14 +1300,6 @@
       }
       Bookmarks.setProgress(currentBook.id, location);
       schedulePushState();
-      if (!fromTts) {
-        // 翻页停稳 2 秒后恢复后台同步，并立即做一次合并。
-        savePauseTimer = setTimeout(() => {
-          autoSyncPaused = false;
-          savePauseTimer = null;
-          backgroundSync();
-        }, 2000);
-      }
     }, 500);
   }
 
@@ -1287,7 +1385,9 @@
     syncing = true;
     try {
       await Sync.migrateLegacyIds();
-      await Sync.pullState();
+      // 启动同步以本机正在读的书为准：只补别的书/书签/历史，不覆盖刚恢复的
+      // 位置、字号、模式（电脑端 state.json 时间戳可能比手机新，内容却更旧）。
+      await Sync.pullState({ localFirst: true });
       await Sync.pushState();
       // 启动时把本机有、电脑书库里没有的书补传，手机才能看到电脑上以前导入的书。
       await Sync.syncBooksToServer();
@@ -1344,9 +1444,34 @@
     try { adapter.refreshReadMarks(); } catch (e) { /* 单页渲染失败不影响同步 */ }
   }
 
+  // 自动跟随远端进度：谁最后真实动过就以谁为准，静置的一端自己跟过去。
+  // 本机刚翻过页或还在朗读时不跳，免得读到一半被拉走；不额外偏袒手机或电脑。
+  async function followRemoteProgress(list) {
+    if (!currentBook || !adapter || followingRemote || !list || !list.length) return;
+    const adv = list.slice().sort((a, b) => b.at - a.at)
+      .find(x => x.bookId === currentBook.id);
+    if (!adv) return;
+    // 眼前正文已在远端位置就不用跳（避免每次同步都重排一次）。
+    const here = adapter.getLocationSync ? adapter.getLocationSync() : null;
+    if (here && here.chapter === adv.location.chapter &&
+        Math.abs((here.scrollTop || 0) - (adv.location.scrollTop || 0)) < 40 &&
+        here.page === adv.location.page) return;
+    if (TTS.state && TTS.state().playing) return;
+    if (Date.now() - lastLocalActionAt < REMOTE_FOLLOW_IDLE_MS) return;
+    if (Date.now() < restoringGuardUntil) return;
+    followingRemote = true;
+    try {
+      await adapter.restoreLocation(adv.location || {});
+      renderLocation();
+      // 这里刻意不写进度：合并时已保留远端 updatedAt。若此刻写一次，
+      // 时间戳会变成「本机当下」，另一端反过来跟随，形成来回跳。
+    } catch (e) { /* 跟随失败不影响当前阅读 */ }
+    finally { followingRemote = false; }
+  }
+
   // ---- 后台自动同步：定时悄悄合并两端进度/书签，无需手动点按钮 ----
   // 只在连接可用、页面可见、且最近没有翻页动作时执行；朗读时同样同步，
-  // 但只刷新标记和列表，不把当前阅读位置带回远端，避免正在读的句子跳走。
+  // 但只刷新标记和列表，不在朗读过程中跳位置。
   async function backgroundSync() {
     if (autoSyncPaused || syncing) return;
     if (Settings.get().autoSync === false) return;
@@ -1354,8 +1479,12 @@
     syncing = true;
     try {
       const ok = await Sync.syncNow(true); // quiet：不改主题/字号/上次打开的书
+      // 即使回写（push）失败，pull 阶段合并到的远端新位置也仍有效，照常取出跟随。
+      // takeRemoteAdvances 必须在 syncNow 之后调用（advance 是 pull 阶段记录的）。
+      const advances = Sync.takeRemoteAdvances ? Sync.takeRemoteAdvances() : [];
+      // 本机静置时跟随最后真实动过的一端；正在读则不跳。
+      if (advances.length) followRemoteProgress(advances);
       if (ok) {
-        // 只更新列表和已读黄标，不动当前阅读视图的位置
         applyRemoteReadMarks();
         if (document.body.dataset.panel === 'bookmarks') renderBookmarks();
         if (document.body.dataset.panel === 'history') renderHistory();
@@ -1513,7 +1642,7 @@
       const chapters = adapter.chapters || [];
       for (let i = 0; i < chapters.length; i++) {
         let units = [];
-        try { units = await adapter.getUnitsForChapter(i) || []; } catch (e) { units = []; }
+        try { units = await getChapterUnits(i) || []; } catch (e) { units = []; }
         units.forEach(u => {
           const t = (u && u.text ? u.text : (typeof u === 'string' ? u : '')) || '';
           if (!t.trim()) return;
@@ -2197,63 +2326,43 @@
         hostTestBtn.textContent = oldLabel;
       }
     };
-    $('#btn-sync-test').onclick = async () => {
-      Settings.set('syncAddress', $('#sync-address').value.trim());
-      const btn = $('#btn-sync-test');
-      const status = $('#sync-status');
-      const oldLabel = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '连接中…';
-      status.textContent = '连接中…';
-      try {
-        const info = await Sync.ping();
-        status.textContent = '已连接';
-        toast('连接成功：' + (info.addresses || []).join(', '));
-        refreshRemoteList();
-      } catch (e) {
-        status.textContent = '未连接';
-        toast('连接失败：' + ((e && e.message) || e) + '（确认电脑已运行、同一 Wi-Fi、防火墙放行 8766）');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldLabel;
-      }
-    };
-    $('#btn-sync-info').onclick = async () => {
+    const infoBtn = $('#btn-sync-info');
+    if (infoBtn) infoBtn.onclick = async () => {
       try {
         const current = await Sync.info();
         const address = (current.addresses || [])[0];
         if (!address) { toast('未获取到局域网地址'); return; }
-        // 电脑本机走同源/127.0.0.1:8765；手机和局域网设备必须走 8766 代理。
-        const url = isMobileUi()
-          ? 'http://' + address + ':8766'
-          : 'http://127.0.0.1:8765';
-        $('#sync-address').value = url;
-        Settings.set('syncAddress', url);
-        toast('已填入电脑地址：' + url);
+        // 这个地址是给手机填的，一律用 8766 代理口；电脑本机同步走同源，不用填。
+        const url = 'http://' + address + ':8766';
+        const input = $('#sync-address');
+        if (input) input.value = url;
+        toast('把 ' + url + ' 填到手机的「电脑地址」即可');
       } catch (e) {
         toast('请先确保电脑端正在运行');
       }
     };
-    $('#btn-sync-pull-state').onclick = async () => {
+    const copyBtn = $('#btn-sync-copy');
+    if (copyBtn) copyBtn.onclick = async () => {
+      const input = $('#sync-address');
+      const url = input && input.value.trim();
+      if (!url) { toast('请先点「获取地址」'); return; }
       try {
-        recordNow('sync', '同步拉取时');
-        await Sync.pullState();
-        await renderLibrary();
-        toast('进度与书签已拉取（已按本地更新合并）');
-        renderBookmarks();
-      }
-      catch (e) { toast('拉取失败：' + e.message); }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = url;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        toast('已复制 ' + url);
+      } catch (e) { toast('复制失败，请手动选中输入框里的地址'); }
     };
-    $('#btn-sync-push-state').onclick = async () => {
-      try {
-        recordNow('sync', '同步上传时');
-        await Sync.pushState();
-        toast('进度与书签已上传');
-      }
-      catch (e) { toast('上传失败：' + e.message); }
-    };
-    $('#btn-sync-pull-books').onclick = async () => {
-      const btn = $('#btn-sync-pull-books');
+    const pullBooksBtn = $('#btn-sync-pull-books');
+    if (pullBooksBtn) pullBooksBtn.onclick = async () => {
+      const btn = pullBooksBtn;
       if (btn) { btn.disabled = true; btn.textContent = '正在下载…'; }
       toast('正在从电脑下载书籍到本机…');
       try {
@@ -2280,14 +2389,6 @@
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = '下载桌面书籍'; }
       }
-    };
-    $('#btn-sync-push-books').onclick = async () => {
-      try {
-        recordNow('sync', '同步上传书籍时');
-        const count = await Sync.uploadAll();
-        toast('已上传 ' + count + ' 本书');
-        refreshRemoteList();
-      } catch (e) { toast('上传失败：' + e.message); }
     };
   }
 
@@ -2347,7 +2448,7 @@
       if (chapterTextsCache[i]) continue;
       let units = [];
       if (adapter.getUnitsForChapter) {
-        try { units = await adapter.getUnitsForChapter(i) || []; } catch (e) { units = []; }
+        try { units = await getChapterUnits(i) || []; } catch (e) { units = []; }
       }
       chapterTextsCache[i] = units.map(u => {
         const t = (u && u.text) ? u.text : (typeof u === 'string' ? u : '');
@@ -2625,7 +2726,7 @@
       }
       for (let i = 0; i < chapters.length; i++) {
         let units = [];
-        try { units = await adapter.getUnitsForChapter(i) || []; } catch (e) { units = []; }
+        try { units = await getChapterUnits(i) || []; } catch (e) { units = []; }
         units.forEach(u => {
           const t = (u && u.text ? u.text : (typeof u === 'string' ? u : '')) || '';
           if (!t.trim()) return;
@@ -2688,7 +2789,8 @@
     if (mini) {
       const p = Math.max(0, Math.min(100, percent || 0));
       mini.textContent = /失败/.test(text) ? '失败'
-        : (p >= 100 ? '已完成' : (p > 0 ? Math.round(p) + '%' : ''));
+        : (/正在加载/.test(text) ? '加载中'
+          : (p >= 100 ? '已完成' : (p > 0 ? Math.round(p) + '%' : '')));
     }
   }
   async function refreshPrebuiltStatus() {
@@ -2710,7 +2812,11 @@
         // 新增/删除音频后目录里的语音标记跟着更新
         refreshTocPrebuilt();
       }
-      if (st.state === 'running' || st.state === 'cancelling') {
+      if (st.engineLoading) {
+        // 模型按需加载期间还没有句子能开始合成，先明确告诉用户在等引擎，
+        // 免得看着 0/N 的进度以为卡死。
+        setPrebuiltStatus('正在加载语音引擎…（首次加载约 20 秒，之后自动开始预合成）', 0);
+      } else if (st.state === 'running' || st.state === 'cancelling') {
         const pct = st.total ? Math.round(st.done / st.total * 100) : 0;
         // 失败原因（lastError）直接显示出来：主批次结束后会自动串行补做一次，
         // 仍失败的才留到下次点开始，避免用户看到「失败 N 句」误以为数据丢了。
@@ -2781,12 +2887,16 @@
       const i = indices[k];
       let units = [];
       if (adapter && adapter.getUnitsForChapter) {
-        try { units = await adapter.getUnitsForChapter(i) || []; } catch (e) { units = []; }
+        try { units = await getChapterUnits(i) || []; } catch (e) { units = []; }
       }
       const ch = chapters[i] || {};
       const chTitle = ch.title ? ch.title : '第 ' + (i + 1) + ' 章';
       units.forEach(u => {
-        const t = (u && u.text ? u.text : (typeof u === 'string' ? u : '')) || '';
+        // 开简体模式时用原文（繁体）合成：繁转简会改变部分字的字形/读音
+        // （如「乾坤」），原文合成效果更好。朗读匹配走 normMatch 归一化，
+        // 清单存原文、朗读用简体文本都能命中，不影响下划线与播放。
+        const raw = u && u.rawText;
+        const t = (raw ? raw : (u && u.text ? u.text : (typeof u === 'string' ? u : ''))) || '';
         if (t.trim()) texts.push({ text: t.trim(), chapter: i, chapterTitle: chTitle });
       });
       if (onProgress) onProgress(k, indices.length);
@@ -2909,8 +3019,8 @@
 
   function stopPrebuiltOnLeave() {
     if (!prebuiltPollTimer || !currentBook) return;
-    if (remotePrebuiltActive) {
-      // 任务在电脑上跑，手机切后台/锁屏不该打断；只停轮询，回来再续上看进度。
+    if (remotePrebuiltActive || localPrebuiltBackground) {
+      // 电脑本机任务也常驻：最小化/切后台只停轮询，服务端继续合成，回来再看进度。
       stopPrebuiltPoll();
       return;
     }
@@ -2918,16 +3028,23 @@
     if (window.Prebuilt && Prebuilt.cancelBeacon) Prebuilt.cancelBeacon(currentBook.id, s.ttsVoice);
     stopPrebuiltPoll();
   }
-  function startPrebuiltPoll(remote) {
+  function startPrebuiltPoll(remote, taskBookId, taskBookName) {
     if (remote) remotePrebuiltActive = true;
+    else localPrebuiltBackground = true;
+    // 任务归属的书必须钉住：手机看 A 书时让电脑合成 B 书，切回 A 之后
+    // 轮询不能再拿 currentBook 去查状态，否则进度变成 A 的，提示文本来回跳。
+    const pollBookId = taskBookId || (currentBook && currentBook.id) || '';
+    const pollBookName = taskBookName || (currentBook && currentBook.name) || '这本书';
+    const bookTag = '《' + String(pollBookName).slice(0, 12) + '》';
     stopPrebuiltPoll();
     let autoDownloaded = false;
     prebuiltPollTimer = setInterval(async () => {
       const note = remote ? $('#remote-prebuilt-status') : null;
+      // 状态栏显示用户当前正在看的书；正在跑的任务另用 remote 提示条显示，两者不串。
       await refreshPrebuiltStatus();
       const s = Settings.get();
       try {
-        const st = await Prebuilt.status(currentBook ? currentBook.id : '', s.ttsVoice);
+        const st = await Prebuilt.status(pollBookId, s.ttsVoice);
         if (st.state === 'running' || st.state === 'cancelling') {
           // 手机远程时把“电脑工作到哪了”持续写在状态栏，而不是只弹一下就消失
           if (remote && note) {
@@ -2935,37 +3052,39 @@
             const total = Number(st.total || 0);
             const pct = total ? Math.round(done * 100 / total) : 0;
             const cur = String(st.currentText || '').trim();
-            note.textContent = (st.state === 'cancelling' ? '电脑正在取消：'
-              : '电脑已收到，正在合成：') + done + '/' + (total || '?') + ' 句（' + pct + '%）' +
+            note.textContent = bookTag + (st.state === 'cancelling' ? ' 电脑正在取消：'
+              : ' 电脑正在合成：') + done + '/' + (total || '?') + ' 句（' + pct + '%）' +
               (cur ? ' · 当前：' + cur.slice(0, 20) : '');
           }
           return;
         }
         stopPrebuiltPoll();
+        if (!remote) localPrebuiltBackground = false;
         if (TTS.refreshPrebuilt) TTS.refreshPrebuilt(true);
         if (remote && st.state === 'done' && !autoDownloaded) {
           autoDownloaded = true;
           remotePrebuiltActive = false;
-          if (note) note.textContent = '电脑已合成完成，正在把音频下载到手机…';
+          if (note) note.textContent = bookTag + ' 电脑已合成完成，正在把音频下载到手机…';
           toast('电脑预合成完成，正在自动下载音频到手机…');
           try {
             const r = await Prebuilt.autoDownload(40, 0, autoDlNotice);
-            if (note) note.textContent = '电脑已合成完成，本次新增下载 ' + ((r && r.downloaded) || 0) + ' 句。';
+            if (note) note.textContent = bookTag + ' 电脑已合成完成，本次新增下载 ' + ((r && r.downloaded) || 0) + ' 句。';
             refreshPrebuiltDoneMarks();
             refreshPrebuiltChapterView(true);
           } catch (e) {
-            if (note) note.textContent = '自动下载失败，可点「下载当前书的预合成音频」重试';
+            if (note) note.textContent = bookTag + ' 自动下载失败，可点「下载当前书的预合成音频」重试';
           }
         } else if (remote) {
           remotePrebuiltActive = false;
-          if (note && st.state === 'cancelled') note.textContent = '电脑上的任务已取消，本次新增 ' + (st.done || 0) + ' 句；已合成的音频仍保留，可继续下载或续跑。';
-          else if (note) note.textContent = '电脑上没有正在进行的任务（状态：' + (st.state || 'idle') + '）。';
+          if (note && st.state === 'cancelled') note.textContent = bookTag + ' 电脑上的任务已取消，本次新增 ' + (st.done || 0) + ' 句；已合成的音频仍保留，可继续下载或续跑。';
+          else if (note) note.textContent = bookTag + ' 电脑上没有正在进行的任务（状态：' + (st.state || 'idle') + '）。';
         }
       } catch (e) {
         stopPrebuiltPoll();
+        if (!remote) localPrebuiltBackground = false;
         if (remote) {
           remotePrebuiltActive = false;
-          if (note) note.textContent = '连不上电脑了，进度不再刷新；恢复后可重新发起。';
+          if (note) note.textContent = bookTag + ' 连不上电脑了，进度不再刷新；恢复后可重新发起。';
         }
       }
     }, 3000);
@@ -3016,6 +3135,9 @@
         ? Array.from(selectedChapters).sort((a, b) => a - b)
         : chapters.map((_, i) => i);
       if (!indices.length) { toast('请先选择章节，或点「全选」'); return; }
+      // 用户明确只勾了部分章节时，这些句子要插到当前运行队列前面，
+      // 否则点第 20 章会被整本书队列挡在后面，看起来像"只做了一小段"。
+      const priority = !!(selectedChapters && selectedChapters.size && selectedChapters.size < chapters.length);
       setPrebuiltStatus('正在收集章节句子…', 0);
       try {
         // 带上章节信息：服务端写进 manifest，手机端下载时能看出哪些章节有音频
@@ -3026,7 +3148,13 @@
         setPrebuiltStatus('已收集 ' + texts.length + ' 句，正在提交到电脑端批量合成…', 0);
         const p = prebuiltParams();
         const voice = p.voice || s.ttsVoice;
-        const r = await Prebuilt.start(currentBook.id, currentBook.name, voice, p.rate, texts, p.workers, false, force);
+        // GPT 音色首次使用需要加载模型：提交前就把提示打出来，别让用户对着 0/N 干等。
+        const es = window.TTS && TTS.engineState ? TTS.engineState() : {};
+        if (String(voice || '').indexOf('gpt_') === 0 &&
+            !(voice === 'gpt_shijuju' ? es.gptV4Ready : es.gptReady)) {
+          setPrebuiltStatus('正在加载语音引擎…（首次加载约 20 秒，之后自动开始预合成）', 0);
+        }
+        const r = await Prebuilt.start(currentBook.id, currentBook.name, voice, p.rate, texts, p.workers, true, force, priority);
         Prebuilt.rememberVoice(currentBook.id, voice);
         if (r.started) {
           const reused = Number(r.reused) || 0;
@@ -3038,7 +3166,9 @@
           startPrebuiltPoll();
         } else if (Number(r.appended) > 0) {
           // 运行中又勾选了新章节：服务端已把新句子并入同一队列，继续轮询同一任务即可。
-          toast('已把 ' + r.appended + ' 句新勾选内容加入当前预合成队列，接着合成');
+          toast(r.priority
+            ? ('已把 ' + r.appended + ' 句优先加入队列，接下来先合成你勾选的章节')
+            : ('已把 ' + r.appended + ' 句新勾选内容加入当前预合成队列，接着合成'));
           startPrebuiltPoll();
         } else {
           toast('预合成正在进行中');
@@ -3208,6 +3338,7 @@
         ? Array.from(selectedChapters).sort((a, b) => a - b)
         : chapters.map((_, i) => i);
       if (!indices.length) { toast('请先选择章节，或点「全选」'); return; }
+      const priority = !!(selectedChapters && selectedChapters.size && selectedChapters.size < chapters.length);
       const note = $('#remote-prebuilt-status');
       if (note) note.textContent = '正在从本书收集句子…';
       let texts;
@@ -3224,12 +3355,14 @@
       if (note) note.textContent = '正在提交 ' + texts.length + ' 句到电脑（' + voice + '、语速 ' + p.rate + '%、' + p.workers + ' 路）…';
       setPrebuiltStatus('正在提交到电脑批量合成…', 0);
       try {
-        const r = await Prebuilt.start(currentBook.id, currentBook.name, voice, p.rate, texts, p.workers, true);
+        const r = await Prebuilt.start(currentBook.id, currentBook.name, voice, p.rate, texts, p.workers, true, false, priority);
         Prebuilt.rememberVoice(currentBook.id, voice);
         remotePrebuiltActive = true;
-        if (note) note.textContent = '电脑已收到任务（共 ' + (r.total || texts.length) + ' 句），正在准备合成…可以锁屏离开。';
+        remotePrebuiltBookId = currentBook.id;
+        remotePrebuiltBookName = currentBook.name;
+        if (note) note.textContent = '《' + String(currentBook.name).slice(0, 12) + '》 电脑已收到任务（共 ' + (r.total || texts.length) + ' 句），正在准备合成…可以锁屏离开。';
         toast(r.started ? ('电脑已收到并开始预合成 ' + r.total + ' 句') : '电脑已收到：这本书正在合成中');
-        startPrebuiltPoll(true);
+        startPrebuiltPoll(true, remotePrebuiltBookId, remotePrebuiltBookName);
       } catch (e) {
         const msg = (e && e.message ? e.message : String(e));
         if (note) note.textContent = '电脑没收到任务：' + msg + '（请确认电脑阅读器正在运行、地址正确）';
@@ -3374,6 +3507,7 @@
     TTS.installNativeListeners();
     TTS.setCallbacks({
       onStart(unit, index) {
+        markUserAction(); // 正在朗读算本机活动，跟随要等停下来
         const total = TTS.state().total || 1;
         setTtsButtons('play');
         const _pb = $('#tts-progress-bar'); if (_pb) _pb.style.width = Math.round((index / total) * 100) + '%';
@@ -3442,7 +3576,7 @@
       onStatus(status) {
         $('#tts-status').textContent = status;
         if (status === '已暂停') setTtsButtons('pause');
-        else if (status === '朗读中') setTtsButtons('play');
+        else if (String(status).indexOf('朗读中') === 0) setTtsButtons('play');
       },
       // 非致命提示（如 AI 语音失败改用系统语音）弹窗告知，不塞进状态栏挤乱 UI
       onNotice(message) {
@@ -3778,10 +3912,10 @@
       const atPrev = adapter.isAtStart && adapter.isAtStart();
       if ((dy > 0 && atNext) || (dy < 0 && atPrev)) {
         event.preventDefault();
-        // EPUB 滚动模式：滚到当前内容顶/底就停住，不自动跳到下一章/下一页。
-        // 想继续看后面内容请点「下一页/上一页」按钮或走目录（仍走 advanceSection）。
-        if (adapter.advanceSection) return;
-        wheelTurn(dy > 0 ? 1 : -1);
+        // 用户要求（所有格式）：滚动模式滚到本章顶/底就停住，绝不自动切到下一章/上一章。
+        // 换章只能用「上一章/下一章」按钮或目录点击。之前只有 EPUB 停住，MOBI/TXT
+        // 会 wheelTurn→turnPage→goToChapter 自动跳章，现在统一在这里拦掉。
+        return;
       }
     }, { passive: false });
 
@@ -3818,10 +3952,10 @@
     };
     // Windows 窗口贴合：只给 WebView2 壳显示，点一下让窗口上贴屏幕、下贴任务栏、宽 66%。
     const fitBtn = $('#btn-fit-window');
+    const isWinShell = window.__READER_PLATFORM__ === 'win' ||
+      !!(window.chrome && window.chrome.webview);
     if (fitBtn) {
-      const isWin = window.__READER_PLATFORM__ === 'win' ||
-        !!(window.chrome && window.chrome.webview);
-      if (isWin) {
+      if (isWinShell) {
         fitBtn.classList.add('win-visible');
         fitBtn.onclick = () => {
           if (window.chrome && window.chrome.webview) {
@@ -3832,37 +3966,66 @@
       }
     }
 
+    // 语音模型下载器入口（仅 Windows 壳）：点一下由原生壳拉起本地 9897 服务并在软件内弹出完整下载管理器。
+    const mmEntry = $('#model-manager-entry');
+    const mmBtn = $('#btn-model-manager');
+    if (mmEntry && mmBtn && isWinShell) {
+      mmEntry.classList.add('win-visible');
+      mmBtn.onclick = () => {
+        showModelManager();
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage({ type: 'open-model-manager' });
+        }
+      };
+      const mmClose = $('#mm-close');
+      if (mmClose) mmClose.onclick = hideModelManager;
+    }
+
     $('#viewport').addEventListener('scroll', () => {
       updateCustomScrollbar();
       if (adapter && Settings.get().mode === 'scroll') updateLocation();
     }, { passive: true });
 
+    // 拖动窗口边缘改宽度时，浏览器每帧都发 resize；原来每帧都重排整本书并滚回锚点，
+    // 视觉上来回跳、闪得厉害。改为：拖动期间冻结正文（保持开始时的显示，哪怕被裁切），
+    // 只有停止拖动（resize 静默一段时间=松手）后才真正重排一次。
+    let winResizeTimer = null;
+    let resizeUnfreezeTimer = null;
+    window.__readerResizing = false;
+    const relayoutAfterResize = () => {
+      if (!adapter) return;
+      if (adapter.handleResize) adapter.handleResize();
+      else if (adapter.applyLayout) {
+        const snap = captureScrollPos();
+        adapter.applyLayout();
+        restoreScrollPos(snap);
+      }
+      updateLocation();
+      updateAiTopHeight();
+      updateToolbarCompact();
+      updateCustomScrollbar();
+      // 重排本身会让 ResizeObserver 再报一次尺寸变化。冻结标记不能立刻清掉，
+      // 否则那次回调会再触发一遍重排，把刚恢复的位置又拉回章首。延迟到
+      // 适配器锚点保护期（约 1.5 秒）结束后才解冻。
+      clearTimeout(resizeUnfreezeTimer);
+      resizeUnfreezeTimer = setTimeout(() => { window.__readerResizing = false; }, 1600);
+    };
     window.addEventListener('resize', () => {
-      // 宽屏缩到手机宽度时补上视图标记：手机 CSS 靠 data-mobile-view 隐藏侧栏，
-      // 缺了它侧栏和正文会同时显示，正文被挤窄、看起来像左右被裁切。
+      // 宽屏↔手机宽度的结构性切换必须立即做，否则侧栏/正文会同时显示。
       const mobile = isMobileUi();
       if (mobile && !document.body.dataset.mobileView) {
         mobileShow(currentBook ? 'reader' : 'library');
       } else if (!mobile && document.body.dataset.mobileView) {
         delete document.body.dataset.mobileView;
-        // 手机阅读视图会把侧栏收起，回到宽屏时直接清掉标记，避免状态恢复逻辑把它又藏起来。
         document.body.classList.remove('sidebar-hidden');
       }
-      if (adapter) {
-        if (adapter.handleResize) {
-          // EPUB 自己处理：和它的 ResizeObserver 防抖合并，避免两次恢复互相冲掉。
-          adapter.handleResize();
-        } else if (adapter.applyLayout) {
-          // 其它格式继续用滚动比例恢复。
-          const snap = captureScrollPos();
-          adapter.applyLayout();
-          restoreScrollPos(snap);
-        }
-        updateLocation();
-      }
-      updateAiTopHeight();
-      updateToolbarCompact();
-      updateCustomScrollbar();
+      // 正文重排延后到松手后（拖动期间冻结）。连点 resize 不断重置定时器。
+      // 600ms：慢速拖动每步可能隔 300~500ms，220ms 会被误判成松手，
+      // 导致拖动途中每步都重排一次、位置反复被拉扯（表现为跳回章首）。
+      window.__readerResizing = true;
+      clearTimeout(resizeUnfreezeTimer);
+      clearTimeout(winResizeTimer);
+      winResizeTimer = setTimeout(relayoutAfterResize, 600);
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -3870,29 +4033,50 @@
         // 关页面/切后台都会先走这里；EPUB 滚动模式此时布局已在拆、读到的是假 0，
         // 交给滚动时的实时保存即可，别用假位置覆盖。
         recordNow('exit', '切换到后台时', true);
+        try { saveUiState(); } catch (e) {}
         stopPrebuiltOnLeave();
       } else {
         // 切回前台：立即把电脑端的最新进度合并过来（用户往往就是这时想续读）
         backgroundSync();
-        // 远程合成任务在电脑上继续跑，回来接着看进度；完成会自动下载音频。
-        if (remotePrebuiltActive && currentBook) startPrebuiltPoll(true);
+        // 合成任务在电脑上继续跑，回来接着看进度；远程任务完成会自动下载音频。
+        if (currentBook && (remotePrebuiltActive || localPrebuiltBackground))
+          startPrebuiltPoll(remotePrebuiltActive, remotePrebuiltBookId, remotePrebuiltBookName);
         if (currentBook && !ReadingHistory.hasDaily(currentBook.id)) recordNow('daily', '每日记录');
       }
     });
-    window.addEventListener('pagehide', () => { recordNow('exit', '退出时', true); stopPrebuiltOnLeave(); });
-    window.addEventListener('beforeunload', () => { recordNow('exit', '关闭时', true); stopPrebuiltOnLeave(); });
+    // 关闭时把当前界面状态（侧栏是否展开、停在哪个面板）一起存下：
+    // 之前只在手动切换时保存，若开着侧栏直接关窗，重开可能读到旧的「已收起」状态。
+    const saveStateOnLeave = () => { try { saveUiState(); } catch (e) {} ZhConvert && ZhConvert.flushNow && ZhConvert.flushNow(); };
+    window.addEventListener('pagehide', () => { recordNow('exit', '退出时', true); saveStateOnLeave(); stopPrebuiltOnLeave(); });
+    window.addEventListener('beforeunload', () => { recordNow('exit', '关闭时', true); saveStateOnLeave(); stopPrebuiltOnLeave(); });
 
     setInterval(() => {
       if (currentBook && !ReadingHistory.hasDaily(currentBook.id)) recordNow('daily', '每日记录');
     }, 60000);
 
-    window.readerRecordExit = () => recordNow('exit', '安卓切到后台时');
+    // 只在用户真实交互（点按/滚轮/触摸/按键）时标记「本机活动」，供自动跟随
+    // 判断静置。程序性滚动/同步重排不算活动，否则静置一端永远等不到跟随。
+    ['pointerdown', 'wheel', 'touchstart', 'keydown'].forEach(type => {
+      document.addEventListener(type, () => { markUserAction(); }, { passive: true, capture: true });
+    });
+
+    // 同步模块要知道「本机正在读哪本书」，仅在启动恢复窗口内保护它。
+    window.readerCurrentBookId = () => currentBook && currentBook.id;
+    window.readerStartupGuard = () => Date.now() - appBootAt < 12000;
+    // 安卓 onPause 走这里：除了记阅读进度，必须同时记下当前界面，
+    // 否则在运行界面切后台时 WebView 若不触发 visibilitychange，重开就回书架。
+    window.readerSaveUiState = () => { try { saveUiState(); } catch (e) {} };
+    window.readerRecordExit = () => {
+      recordNow('exit', '安卓切到后台时');
+      window.readerSaveUiState();
+    };
     window.readerDailyCheck = () => {
       if (currentBook && !ReadingHistory.hasDaily(currentBook.id)) recordNow('daily', '每日记录');
     };
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', event => {
-        if (event.data && event.data.type === 'app-exit') recordNow('exit', '关闭窗口时', true);
+        if (event.data && event.data.type === 'app-exit') { recordNow('exit', '关闭窗口时', true); saveStateOnLeave(); }
+        handleModelManagerMessage(event.data);
       });
     }
     updateToolbarCompact();
@@ -3901,6 +4085,9 @@
   async function init() {
     Settings.load();
     Settings.apply();
+    // 繁简转换结果从本地保存载入（不阻塞启动）：重启后正文/朗读/匹配的繁简转换
+    // 直接读已保存的结果，不用重新逐字转换。新结果由 zhconv 自动批量写回本地。
+    try { if (window.ZhConvert && ZhConvert.loadSaved) ZhConvert.loadSaved(); } catch (e) { /* ignore */ }
     bindReader();
     bindSettings();
     bindTts();

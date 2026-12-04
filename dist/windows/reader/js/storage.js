@@ -1,7 +1,8 @@
 /* 本地书籍库：IndexedDB 保存原始文件，离线可用 */
 window.BookStore = (function () {
   const DB_NAME = 'local-reader';
-  const VERSION = 3;
+  // v4：新增 zhConv 仓库——繁简转换结果持久化保存到本机，重启软件不用重算。
+  const VERSION = 4;
   let dbPromise = null;
 
   function open() {
@@ -20,6 +21,10 @@ window.BookStore = (function () {
         // 解析结果缓存（TXT 解码+分章）：key 含书ID/大小/规则版本，重开大书不重复解析。
         if (!db.objectStoreNames.contains('parseCache')) {
           db.createObjectStore('parseCache', { keyPath: 'key' });
+        }
+        // 繁简转换结果：key=繁体原文，value=简体。持久化保存，重启软件仍可直接读取。
+        if (!db.objectStoreNames.contains('zhConv')) {
+          db.createObjectStore('zhConv', { keyPath: 'k' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -115,6 +120,18 @@ window.BookStore = (function () {
     },
     clearParseCache() {
       return run('readwrite', store => store.clear(), 'parseCache');
+    },
+    // ---- 繁简转换结果（本地持久化，重启不丢） ----
+    // 一次性取全部已保存的转换；量级为「读过的书里出现过的句子」，通常几万条。
+    getAllZhConv() {
+      return run('readonly', store => store.getAll(), 'zhConv').then(list => list || []);
+    },
+    // 批量写入新转换的句子：一次事务写完，避免每句都开事务拖慢朗读。
+    putZhConvBatch(pairs) {
+      if (!pairs || !pairs.length) return Promise.resolve();
+      return run('readwrite', store => {
+        pairs.forEach(p => store.put({ k: p.k, v: p.v }));
+      }, 'zhConv').catch(() => {});
     }
   };
 })();

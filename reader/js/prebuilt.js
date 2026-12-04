@@ -6,6 +6,94 @@ window.Prebuilt = (function () {
     const url = (s.localAiUrl || 'http://127.0.0.1:8766');
     return String(url).replace(/\/$/, '');
   }
+  // 电脑端（Windows WebView2）预合成文件的读取走 exe 自带的 8765 服务：
+  // 它永远在、零依赖，只做本地文件传输。8766 只在「下达合成任务」时才需要，
+  // 起不起、模型加载快不快都不影响预合成音频的朗读与显示。
+  // 手机端仍走 8766 远程读电脑文件（手机连不到电脑的 8765 静态服务）。
+  function isDesktopShell() {
+    if (window.AndroidTTS) return false;
+    return window.__READER_PLATFORM__ === 'win' || !!(window.chrome && window.chrome.webview);
+  }
+  function fileBase() { return isDesktopShell() ? (window.__prebuiltFileBase || 'http://127.0.0.1:8765') : apiBase(); }
+
+  // 带超时的本地服务请求：手机进朗读面板时会并发查 8766，电脑没开机/不同网段时
+  // fetch 没有超时会干等系统级 TCP 超时（实测数秒），表现就是「点进朗读卡一下」。
+  // 这里统一 1.5 秒超时，失败快速返回空，让已下载缓存/实时合成照常工作。
+  function apiFetch(url, options) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    let p;
+    try {
+      p = fetch(url, controller ? Object.assign({}, options || {}, { signal: controller.signal }) : (options || {}));
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      return Promise.reject(e);
+    }
+    return p.finally(() => { if (timer) clearTimeout(timer); });
+  }
+
+  // 电脑端从 exe 自带 8765 读取全部预合成清单原文，一次拉取、短 TTL 缓存。
+  // C++ 只做文件传输（不解析 JSON），这里解析后按 bookId/voice 提供等价视图。
+  // 旧版 exe 没有 /api/prebuilt/manifests 路由（返回 404）时自动回退 8766：
+  // 用户不重启 exe 也能立刻看到下划线；新版 exe 则完全脱离 8766。
+  let desktopManifests = null, desktopAt = 0, desktopInflight = null, desktopRouteOk = true;
+  async function loadDesktopManifests() {
+    if (!isDesktopShell()) return null;
+    const now = Date.now();
+    if (desktopManifests && now - desktopAt < 2000) return desktopManifests;
+    if (desktopInflight) return desktopInflight;
+    desktopInflight = (async () => {
+      try {
+        if (desktopRouteOk) {
+          const resp = await apiFetch(fileBase() + '/api/prebuilt/manifests');
+          if (resp.ok) {
+            const data = await resp.json();
+            const out = [];
+            (data.manifests || []).forEach(item => {
+              try {
+                const m = JSON.parse(item.text);
+                if (m && m.entries) out.push({ path: item.path, manifest: m });
+              } catch (e) { /* 跳过坏清单 */ }
+            });
+            desktopManifests = out;
+            desktopAt = Date.now();
+            return out;
+          }
+          // 旧 exe 没有这条路由 → 本次进程内永久回退 8766，避免每处都白拉一次 404。
+          if (resp.status === 404) desktopRouteOk = false;
+          else return desktopManifests;
+        }
+        // 回退：用 8766 的 list + manifest-all 拼成等价的 {path, manifest} 结构。
+        // 只对确实有音频的书拉清单，避免空书白等一轮网络超时。
+        const resp = await apiFetch(apiBase() + '/prebuilt/list');
+        if (!resp.ok) return desktopManifests;
+        const data = await resp.json();
+        const books = ((data && data.books) || []).filter(b => b && b.bookId && Number(b.done || 0) > 0);
+        const out = await Promise.all(books.map(async b => {
+          try {
+            const r = await apiFetch(apiBase() + '/prebuilt/manifest-all?bookId=' +
+              encodeURIComponent(b.bookId) + '&voice=' + encodeURIComponent(b.voice || ''));
+            if (!r.ok) return null;
+            const md = await r.json();
+            if (md && md.manifest && md.manifest.entries) return { path: String(b.bookId), manifest: md.manifest };
+          } catch (e) { /* ignore */ }
+          return null;
+        }));
+        const valid = out.filter(Boolean);
+        desktopManifests = valid;
+        desktopAt = Date.now();
+        return valid;
+      } catch (e) { return desktopManifests; }
+      finally { desktopInflight = null; }
+    })();
+    return desktopInflight;
+  }
+  function desktopBooks(bookId) {
+    if (!desktopManifests) return [];
+    return desktopManifests
+      .filter(x => !bookId || String(x.manifest.bookId || '') === String(bookId))
+      .map(x => x.manifest);
+  }
 
   function norm(text) { return String(text == null ? '' : text).trim(); }
   // 文本「匹配」用的归一化：无条件转简体，与繁简显示开关无关。
@@ -13,11 +101,20 @@ window.Prebuilt = (function () {
   // 朗读单元 text 已是简体；如果匹配不归一，简体文本一句都命中不了清单，
   // 于是明明有下划线（下划线走 adapters.canonForMatch 已归一）却全程走实时合成，
   // 表现为「显示有预合成但朗读很慢」。建索引与查询都走这里，两边都归一到简体。
+  // 繁简归一结果缓存：buildIndex 对每句要做 4~6 次 normMatch，几千句就是上万次
+  // toSimplified（逐字符字典查找），是进朗读面板/首次命中预合成的主要同步开销。
+  // 同一句在索引与查询阶段反复出现，缓存后成本近乎归零。
+  const normMatchCache = new Map();
   function normMatch(text) {
-    let s = norm(text).replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
+    const key = String(text == null ? '' : text);
+    const hit = normMatchCache.get(key);
+    if (hit !== undefined) return hit;
+    let s = norm(key).replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
     if (window.ZhConvert && window.ZhConvert.toSimplified) {
       try { s = window.ZhConvert.toSimplified(s); } catch (e) { /* ignore */ }
     }
+    if (normMatchCache.size > 20000) normMatchCache.clear();
+    normMatchCache.set(key, s);
     return s;
   }
   function coreLen(s) { return String(s || '').replace(/\s+/g, '').length; }
@@ -27,6 +124,7 @@ window.Prebuilt = (function () {
   let textEntries = [];
   let textMapOwner = '';
   let indexedManifest = null;
+  let indexedManifestRef = null, indexedVoiceRef = '';
   function addAlias(key, hash) {
     const k = normMatch(key);
     if (!k || textMap[k]) return;
@@ -34,10 +132,16 @@ window.Prebuilt = (function () {
     textEntries.push({ text: k, hash: hash });
   }
   function buildIndex(manifest, bookId, voice) {
+    const owner = (bookId || '') + '|' + (voice || '');
+    // 同一份清单对象 + 同一音色不重复建索引：进面板时 load() 会被多处调用，
+    // manifestAll 的 2 秒缓存返回同一对象，这里再挡一层，避免反复全量逐句归一。
+    if (manifest && manifest === indexedManifestRef && owner === indexedVoiceRef && textMap) return;
+    indexedManifestRef = manifest || null;
+    indexedVoiceRef = owner;
     indexedManifest = manifest || null;
     textMap = Object.create(null);
     textEntries = [];
-    textMapOwner = (bookId || '') + '|' + (voice || '');
+    textMapOwner = owner;
     const entries = (manifest && manifest.entries) || {};
     Object.keys(entries).forEach(h => {
       const e = entries[h] || {};
@@ -132,7 +236,7 @@ window.Prebuilt = (function () {
     if (voiceProbedAt[bookId] && Date.now() - voiceProbedAt[bookId] < 10000) return '';
     voiceProbedAt[bookId] = Date.now();
     try {
-      const resp = await fetch(apiBase() + '/prebuilt/list');
+      const resp = await apiFetch(apiBase() + '/prebuilt/list');
       if (!resp.ok) return '';
       const data = await resp.json();
       const matches = (data.books || []).filter(b => b && String(b.bookId) === String(bookId));
@@ -166,10 +270,17 @@ window.Prebuilt = (function () {
   }
 
   async function fetchManifest(bookId, voice) {
+    if (isDesktopShell()) {
+      const all = await loadDesktopManifests();
+      if (!all) return null;
+      const hit = all.find(x => String(x.manifest.bookId || '') === String(bookId || '') &&
+        (String(x.manifest.voice || '') === String(voice || '') || voice === '*'));
+      return hit ? hit.manifest : null;
+    }
     const url = apiBase() + '/prebuilt/manifest?bookId=' + encodeURIComponent(bookId || '') +
       '&voice=' + encodeURIComponent(voice || '');
     try {
-      const resp = await fetch(url);
+      const resp = await apiFetch(url);
       if (!resp.ok) return null;
       const data = await resp.json();
       return data.manifest || null;
@@ -187,15 +298,65 @@ window.Prebuilt = (function () {
   }
 
   // 把这本书所有音色的预合成合成一份：换音色后仍能统计/播放已有音频。
+  // load()/aggregate()/进面板刷新会连续请求同一份清单，短 TTL 去重（在途请求也复用）。
+  let maCache = new Map();
   async function manifestAll(bookId, voice) {
-    const url = apiBase() + '/prebuilt/manifest-all?bookId=' + encodeURIComponent(bookId || '') +
-      '&voice=' + encodeURIComponent(voice || '');
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) return null;
-      const data = await resp.json();
-      return data.manifest || null;
-    } catch (e) { return null; }
+    const key = apiBase() + '|' + String(bookId || '') + '|' + String(voice || '');
+    const now = Date.now();
+    const hit = maCache.get(key);
+    if (hit && now - hit.at < 2000) return hit.p;
+    const p = (async () => {
+      if (isDesktopShell()) {
+        const all = await loadDesktopManifests();
+        if (!all) return null;
+        const mine = all.filter(x => String(x.manifest.bookId || '') === String(bookId || ''))
+          .map(x => x.manifest);
+        if (!mine.length) return null;
+        if (mine.length === 1) return mine[0];
+        // 多音色：直接合并各清单的 entries（同一 hash 的 voices 汇总），
+        // 不依赖 8766 的 manifest-all 路由，也不做磁盘二次过滤（清单元文字段已够用）。
+        const merged = { bookId: String(bookId || ''), bookName: mine[0].bookName || '',
+                         voice: '*', entries: {}, chapters: [], total: 0 };
+        const chMap = Object.create(null);
+        mine.forEach(m => {
+          (m.chapters || []).forEach(c => {
+            if (!c || c.index === undefined) return;
+            const cur = chMap[c.index] || (chMap[c.index] = { index: c.index, title: '', total: 0 });
+            if (c.title && !cur.title) cur.title = c.title;
+            cur.total = Math.max(cur.total, Number(c.total || 0));
+          });
+          Object.keys(m.entries || {}).forEach(h => {
+            const e = m.entries[h] || {};
+            const v = String(m.voice || '');
+            if (merged.entries[h]) {
+              const vs = merged.entries[h].voices || [];
+              if (v && vs.indexOf(v) < 0) vs.push(v);
+              merged.entries[h].voices = vs;
+              return;
+            }
+            const item = Object.assign({}, e);
+            item.voice = v;
+            item.voices = v ? [v] : [];
+            merged.entries[h] = item;
+          });
+        });
+        merged.chapters = Object.keys(chMap).map(k => chMap[k]).sort((a, b) => a.index - b.index);
+        merged.total = merged.done = Object.keys(merged.entries).length;
+        return merged;
+      }
+      const url = apiBase() + '/prebuilt/manifest-all?bookId=' + encodeURIComponent(bookId || '') +
+        '&voice=' + encodeURIComponent(voice || '');
+      try {
+        const resp = await apiFetch(url);
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        return data.manifest || null;
+      } catch (e) { return null; }
+    })();
+    maCache.set(key, { at: now, p });
+    // 只保留最近几本书的缓存，避免长期占用
+    if (maCache.size > 8) maCache.delete(maCache.keys().next().value);
+    return p;
   }
 
   // 从按音色分册清单（旧服务也支持）自行拼一份「跨音色合并 manifest」，
@@ -243,7 +404,15 @@ window.Prebuilt = (function () {
   }
 
   // 磁盘真实文件的跨音色汇总，供电脑端状态栏/章节表显示「所有音色合计」。
+  // 进朗读面板时此处会被连续调用（绿线 + 章节状态 + 进度），800ms 内复用结果，
+  // 避免重复拉取/重复归并同一份清单——这是首次点进朗读卡顿的主因之一。
+  let aggCache = null, aggAt = 0, aggInflight = null;
   async function aggregate(bookId, preferredVoice) {
+    const key = apiBase() + '|' + String(bookId || '') + '|' + String(preferredVoice || '');
+    const now = Date.now();
+    if (aggInflight && aggInflight.key === key) return aggInflight.p;
+    if (aggCache && aggCache.key === key && now - aggAt < 2000) return aggCache.value;
+    const task = (async () => {
     const [m, books] = await Promise.all([
       manifestAll(bookId, preferredVoice),
       list().catch(() => [])
@@ -275,6 +444,15 @@ window.Prebuilt = (function () {
       manifest: manifest, hashes: hashes, bytes: bytes, formats: formats,
       voices: voices, missing: missing, done: hashes.size, books: mine
     };
+    })();
+    aggInflight = { key, p: task };
+    try {
+      const value = await task;
+      aggCache = { key, value }; aggAt = Date.now();
+      return value;
+    } finally {
+      if (aggInflight && aggInflight.key === key) aggInflight = null;
+    }
   }
 
   // 当前实际用于预合成的音色：手机端可能是本机缓存里的音色，
@@ -393,14 +571,14 @@ window.Prebuilt = (function () {
     const url = apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId || '') +
       '&voice=' + encodeURIComponent(useVoice || '');
     try {
-      const resp = await fetch(url);
+      const resp = await apiFetch(url);
       if (!resp.ok) return idle;
       const st = await resp.json();
       // 用设置里的音色查不到时，探测电脑上真实的合成音色再查一次
       if ((!st || st.state === 'idle') && !detectedVoices[bookId]) {
         const rv = await remoteVoice(bookId);
         if (rv && rv !== useVoice) {
-          const retry = await fetch(apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId) +
+          const retry = await apiFetch(apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId) +
             '&voice=' + encodeURIComponent(rv));
           if (retry.ok) return await retry.json();
         }
@@ -410,19 +588,68 @@ window.Prebuilt = (function () {
   }
 
   function audioUrl(bookId, voice, hash) {
+    // 新旧 exe 都可能开着：只有确认 8765 清单路由可用时才走 8765 音频，
+    // 否则退回 8766，避免音频 404 触发「AI 语音不可用，已切换系统语音」。
+    if (isDesktopShell() && desktopRouteOk) {
+      // 8765 只按 hash 全局找文件，无需 bookId/voice，彻底不依赖 8766。
+      return fileBase() + '/api/prebuilt/audio?hash=' + encodeURIComponent(hash || '');
+    }
     return apiBase() + '/prebuilt/audio?bookId=' + encodeURIComponent(bookId || '') +
       '&voice=' + encodeURIComponent(voice || '') + '&hash=' + encodeURIComponent(hash || '');
   }
 
   // 后端按磁盘真实文件统计的列表：done/bytes/hashes/formats 都只算确实存在的音频。
   // 手机和电脑统一用它显示，清单残留或换扩展名都不会让数字失真。
+  // 同一时刻多处（aggregate/remoteVoice/status/进面板刷新）都会调 list，
+  // 复用 800ms 内的在途/已完成请求，避免每处都拉一次 200KB 全量清单。
+  let listInflight = null, listAt = 0, listCache = null, listOwner = '';
   async function list() {
+    const now = Date.now();
+    const owner = apiBase();
+    if (listOwner !== owner) { listInflight = null; listCache = null; listOwner = owner; }
+    if (listInflight) return listInflight;
+    if (listCache && now - listAt < 2000) return listCache;
+    listInflight = (async () => {
+      if (isDesktopShell()) {
+        const all = await loadDesktopManifests();
+        if (!all) return [];
+        // 清单里的 entries 即磁盘真实条目（由合成端写入），统计口径与 8766 一致。
+        return all.map(x => {
+          const m = x.manifest;
+          const entries = m.entries || {};
+          const hashes = Object.keys(entries);
+          let bytes = 0;
+          const formats = {};
+          hashes.forEach(h => {
+            const e = entries[h] || {};
+            bytes += Number(e.size || 0);
+            const f = String(e.format || (e.file || '').split('.').pop() || 'mp3');
+            formats[f] = (formats[f] || 0) + 1;
+          });
+          return {
+            bookId: m.bookId, bookName: m.bookName, voice: m.voice,
+            total: m.total || hashes.length, done: hashes.length,
+            createdAt: m.createdAt || 0, updatedAt: m.updatedAt || 0,
+            bytes: bytes, hashes: hashes, entryCount: hashes.length,
+            missing: Math.max(0, Number(m.total || hashes.length) - hashes.length),
+            formats: formats, rate: m.rate || 100, chapters: m.chapters || []
+          };
+        });
+      }
+      try {
+        const resp = await apiFetch(apiBase() + '/prebuilt/list');
+        if (!resp.ok) return [];
+        const data = await resp.json();
+        return (data && data.books) || [];
+      } catch (e) { return []; }
+    })();
     try {
-      const resp = await fetch(apiBase() + '/prebuilt/list');
-      if (!resp.ok) return [];
-      const data = await resp.json();
-      return (data && data.books) || [];
-    } catch (e) { return []; }
+      const out = await listInflight;
+      listCache = out; listAt = Date.now();
+      return out;
+    } finally {
+      listInflight = null;
+    }
   }
 
   // 魔数嗅探 Blob 的真实格式并修正 MIME。旧音频可能回退成 .bin/.wav，
@@ -467,12 +694,12 @@ window.Prebuilt = (function () {
   // 触发整本书预合成：units 为 {text} 数组或纯字符串数组，workers 为并行路数(1~4)
   // persist=true 用于手机远程下达：电脑端跳过看门狗，手机锁屏后仍继续合成。
   // force=true 表示覆盖重做所选章节；默认 false 只补做还没合成的句子。
-  async function start(bookId, bookName, voice, rate, units, workers, persist, force) {
+  async function start(bookId, bookName, voice, rate, units, workers, persist, force, priority) {
     const resp = await fetch(apiBase() + '/prebuilt/start', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         bookId: bookId, bookName: bookName, voice: voice, rate: rate, units: units,
-        workers: Number(workers) || 2, persist: !!persist, force: !!force
+        workers: Number(workers) || 2, persist: !!persist, force: !!force, priority: !!priority
       })
     });
     if (!resp.ok) {
@@ -564,12 +791,35 @@ window.Prebuilt = (function () {
       } catch (e) { /* 读缓存失败则回源 */ }
     }
     // voice='*' 时服务端 audio_path 按 hash 全局兜底，不受当前音色影响。
-    const resp = await fetch(audioUrl(bookId, useVoice, hash));
-    if (!resp.ok) throw new Error('预合成音频读取失败');
+    let resp = await fetch(audioUrl(bookId, useVoice, hash)).catch(() => null);
+    // 桌面端旧 exe 的 8765 音频路由只认「文件名正好等于 hash」，
+    // 而清单里的音频多是「第N句_<hash>.mp3」，按 hash 会 404——明明有预合成
+    // 却读不出来，朗读降级实时合成（切音色后听起来就是「用了新音色」）。
+    // 新 exe 已修好匹配；这里再兜一层：8765 取不到就回退 8766（带真实音色）。
+    if ((!resp || !resp.ok) && isDesktopShell()) {
+      const realVoice = audioVoiceForHash(bookId, useVoice, hash);
+      const fb = apiBase() + '/prebuilt/audio?bookId=' + encodeURIComponent(bookId || '') +
+        '&voice=' + encodeURIComponent(realVoice || '') + '&hash=' + encodeURIComponent(hash || '');
+      resp = await apiFetch(fb).catch(() => null);
+    }
+    if (!resp || !resp.ok) throw new Error('预合成音频读取失败');
     const fixed = await fixBlobType(await resp.blob());
     const url = URL.createObjectURL(fixed.blob);
     blobUrlCache.set(cacheKey, url);
     return url;
+  }
+
+  // 合并清单里某 hash 的真实合成音色（用于 8766 回退取文件）。
+  // 合并清单 entries[h].voices 或 voice 记着是用哪个音色合的，优先取第一个。
+  function audioVoiceForHash(bookId, voice, hash) {
+    try {
+      const m = indexedManifest;
+      const e = (m && m.entries && m.entries[hash]) || null;
+      if (!e) return voice && voice !== '*' ? voice : '';
+      const vs = (e.voices || (e.voice ? [e.voice] : [])).filter(v => v && v !== '*');
+      if (vs.length) return vs[0];
+      return voice && voice !== '*' ? voice : '';
+    } catch (e) { return voice && voice !== '*' ? voice : ''; }
   }
 
   // 清单条目 size 之和 = 这本书在电脑上占用的预合成存储空间
@@ -712,11 +962,27 @@ window.Prebuilt = (function () {
       const item = list[i] || {};
       const h = item.hash;
       if (!h) continue;
+      // 本机缓存仍按 voice='*' 统一存，但取文件必须用这条音频的真实音色：
+      // 合并清单里同一本书混了多个音色，旧 8766 不支持 voice='*' 全局兜底，
+      // 直接拿 '*' 请求会全部 404（表现为「已下载 0 句，失败 N 句」）。
       const key = localKey(bookId, voice, h);
       try {
         const old = await BookStore.getPrebuilt(key);
         if (old && old.blob) { skipped += 1; if (onProgress) onProgress(i + 1, list.length); continue; }
-        const resp = await fetch(audioUrl(bookId, voice, h));
+        const voices = [];
+        const addVoice = v => { if (v && voices.indexOf(v) < 0) voices.push(v); };
+        if (voice && voice !== '*') addVoice(voice);
+        addVoice(item.voice);
+        (item.voices || []).forEach(addVoice);
+        if (voice === '*') addVoice('*');
+        let resp = null;
+        for (const v of voices) {
+          try {
+            const r = await fetch(audioUrl(bookId, v, h));
+            if (r && r.ok) { resp = r; break; }
+          } catch (e) { /* 试下一个音色 */ }
+        }
+        if (!resp) throw new Error('音频接口没有返回可用文件');
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const fixed = await fixBlobType(await resp.blob());
         if (!fixed.blob || fixed.blob.size < 100) throw new Error('音频为空');
@@ -833,7 +1099,8 @@ window.Prebuilt = (function () {
           notice('start', { count: pending.length, name: b.bookName || '' });
         }
         out.books += 1;
-        const entries = pending.map(h => ({ hash: h, text: textByHash[h] || '' }));
+        const entries = pending.map(h => ({ hash: h, text: textByHash[h] || '',
+          voice: b.voice || '', voices: b.voice ? [b.voice] : [] }));
         const r = await downloadLocal(b.bookId, voice, entries, null);
         out.downloaded += r.downloaded;
         out.failed += r.failed;
@@ -865,7 +1132,13 @@ window.Prebuilt = (function () {
     }
     const out = [];
     Object.keys(entries).forEach(h => {
-      if (!have.has(h)) out.push({ hash: h, text: (entries[h] || {}).text || '', duration: (entries[h] || {}).duration || 0 });
+      if (have.has(h)) return;
+      const e = entries[h] || {};
+      // 合并清单 voice='*' 时也必须带真实音色，下载接口按它取文件。
+      const voices = Array.isArray(e.voices) ? e.voices.slice() : [];
+      if (e.voice && voices.indexOf(e.voice) < 0) voices.unshift(e.voice);
+      out.push({ hash: h, text: e.text || '', duration: e.duration || 0,
+        voices: voices, voice: voices[0] || '' });
     });
     return out;
   }

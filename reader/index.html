@@ -63,7 +63,6 @@
         <button class="tab" data-panel="bookmarks">书签</button>
         <button class="tab" data-panel="history">历史</button>
         <button class="tab" data-panel="ai">AI朗读</button>
-        <button class="tab" data-panel="settings">设置</button>
         <button class="tab" data-panel="sync">同步</button>
       </nav>
 
@@ -176,9 +175,13 @@
           </div>
         </details>
         <details class="tts-settings">
-          <summary>朗读设置（语音引擎 / 音色 / 语速 / 音调）</summary>
+          <summary>朗读设置（语音引擎 / 音色 / 语速 / 音调 / 模型）</summary>
           <div class="details-body">
           <div class="settings-group">
+            <div class="model-manager-entry win-only" id="model-manager-entry">
+              <button class="mini-btn" id="btn-model-manager" title="打开语音模型下载器：下载模型、检查是否安装正确、暂停/继续下载">⬇ 安装 / 检查语音模型</button>
+              <span id="model-manager-status" class="badge">—</span>
+            </div>
             <label>语音引擎
               <select id="set-tts-engine"><option value="auto">自动（推荐，优先 AI 自然语音）</option><option value="local-ai">AI 自然语音（本地，神经合成）</option><option value="windows">Windows 离线语音</option><option value="android">安卓离线语音</option><option value="system">浏览器本地语音</option><option value="ai">自定义 AI 语音接口</option></select>
             </label>
@@ -207,29 +210,25 @@
         <label class="auto-sync-toggle"><input type="checkbox" id="set-auto-sync" checked><span>自动同步进度与书签</span></label>
         <label class="auto-sync-toggle mobile-only"><input type="checkbox" id="set-auto-download" checked><span>自动下载新预合成音频</span></label>
         <details class="sync-advanced">
-          <summary>连接设置 / 手动同步（自动连上后一般不用展开）</summary>
+          <summary>连接设置（自动连上后一般不用展开）</summary>
           <div class="sync-advanced-body">
-            <label class="stack">电脑地址（手机填一次，朗读和同步同时生效）
+            <label class="stack mobile-only">电脑地址（手机填一次，朗读和同步同时生效）
                   <input type="text" id="set-pc-host" placeholder="192.168.2.8">
             </label>
-            <div class="sync-row">
+            <div class="sync-row mobile-only">
               <button class="mini-btn" id="btn-pc-host-test">测试并应用</button>
             </div>
-            <label class="stack">桌面端地址
-              <input type="text" id="sync-address" placeholder="http://192.168.2.8:8766">
+            <label class="stack desktop-only">给手机填这个地址
+              <input type="text" id="sync-address" placeholder="点「获取地址」自动填入">
             </label>
-            <div class="sync-row">
-              <button class="mini-btn" id="btn-sync-test">测试连接</button>
+            <div class="sync-row desktop-only">
               <button class="mini-btn" id="btn-sync-info">获取地址</button>
+              <button class="mini-btn" id="btn-sync-copy">复制</button>
             </div>
-            <div class="sync-row">
-              <button class="mini-btn" id="btn-sync-pull-state">拉取进度/书签</button>
-              <button class="mini-btn" id="btn-sync-push-state">上传进度/书签</button>
-            </div>
-            <div class="sync-row">
+            <div class="sync-row mobile-only">
               <button class="mini-btn" id="btn-sync-pull-books">下载桌面书籍</button>
-              <button class="mini-btn" id="btn-sync-push-books">上传全部书籍</button>
             </div>
+            <div class="hint">进度、书签、排版自动双向同步；谁最后真正读过就以谁为准，静置的一端自动跟过去。</div>
           </div>
         </details>
         <div class="ai-section-title">桌面书库</div>
@@ -353,6 +352,19 @@
         <button id="update-install" class="update-primary hidden">下载并安装</button>
         <button id="update-dismiss" class="update-ghost">关闭</button>
       </div>
+    </div>
+  </div>
+
+  <div id="model-manager-overlay" class="mm-overlay hidden">
+    <div class="mm-card">
+      <div class="mm-head">
+        <span>⬇ 语音模型下载器</span>
+        <div class="mm-head-actions">
+          <button class="mm-close" id="mm-close" title="关闭">×</button>
+        </div>
+      </div>
+      <div class="mm-hint" id="mm-hint">正在启动模型下载服务…</div>
+      <iframe id="mm-frame" class="mm-frame" src="about:blank" title="语音模型下载器"></iframe>
     </div>
   </div>
 

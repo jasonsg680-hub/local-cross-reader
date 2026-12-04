@@ -29,6 +29,29 @@
 - 端到端验证 `.workbuddy/verify_portable_runtime.py`：仅用自带 Python 启动 TTS、加载 5 个 GPT 音色、合成大肥鱼音色（203KB 有效 WAV）、确认 py7zr 可用，全通过。
 - 顺带修了主线 bug：`tts_server.py` 的 `TtsApp._synth_gpt` 调用了不存在的 `self._looks_wav`（该方法定义在 `PrebuiltManager`），导致 GPT 音色预热失败；已在 `TtsApp` 补上该静态方法。
 
+### 软件内模型下载器（v2.4）
+- Windows 端「⬇ 安装 / 检查语音模型」按钮（`win-only`，安卓端隐藏）：v2.6 起收进「AI 朗读 → 朗读设置」折叠区，不再占面板顶部显眼位置。点一下由 `win/main.cpp` 的 `EnsureModelManager()` 按需拉起本地 9897 服务（pythonw 无窗口、用自带便携 Python），就绪后通过 `model-manager-ready` 消息让前端把 `http://127.0.0.1:9897` 以 iframe 内嵌弹出，完整下载器（多任务、暂停/继续/取消、断点续传、一键体检）都在软件里操作，不必再去找 bat 文件。
+- 脚本路径用 `FindUpward()` 从 exe 目录逐级上溯（exe 在 `dist/windows`，脚本在真正的项目根 `模型下载/下载管理器.py`），顺带把 `FindPythonw()` 也改成上溯查找，避免只认 `dist/windows` 那一层而漏掉自带运行时。
+- 前端消息约定：`open-model-manager`（打开）；原生回 `model-manager-ready` / `model-manager-error`。内嵌 iframe 与主页不同源（8765 vs 9897），DOM 读取要走 CDP 独立执行上下文，正常点按钮/体检不受影响。
+- 下载器页面样式：深色主题下隐藏系统自带的白色滚动条（`scrollbar-width:none` + `::-webkit-scrollbar{display:none}`），保留滚动能力，与阅读器其它页面一致。
+- 无头验证 `.workbuddy/model_manager_verify.mjs`：入口可见性、点击发消息、ready 后 iframe 加载、内嵌页一键体检（19/19 就绪）、关闭复位；`.workbuddy/verify_ui_adjust.mjs`：入口在朗读设置内、浏览器按钮已删、滚动条隐藏，全通过。
+
+### 滚动切章与位置记忆（v2.5）
+- 用户要求：滚动模式滚到章末不要自动切章（原来只有 EPUB 停住，MOBI/TXT 会 `wheelTurn→turnPage→goToChapter` 自动跳章），换章只用「上一章/下一章」按钮或目录。改：`app.js` 的 `#viewport` wheel 监听在章顶/章末一律 `preventDefault+return`，不再调 `wheelTurn`；EPUB iframe 内的 wheel 桥接同理。
+- 用户要求：不按章记忆位置（MOBI 点进旧章会跳回该章上次的 scrollTop，实测第2章 1189→切走再点回仍 1189）。改：`adapters.js` 的 `goToChapter` 在滚动模式切章前把 viewport/EPUB 滚动容器归零（MobiBook 继承 TxtBook 故一并生效；PDF 的 `scrollIntoView(block:'start')` 本就回章首）。
+- 保留整本书续读：`openBook` 的 `restoreLocation` 仍按退出时 `Bookmarks.getProgress` 恢复章号+scrollTop，验证 `.workbuddy/verify_global_resume.mjs`（第4章滚到 600 退出→重开回第4章 600）通过。
+- 电脑端左侧栏删「设置」tab（`showPanel('settings')` 本就重定向到右侧 Aa 浮层，无独立面板），手机端 more-sheet 的设置保留。
+- 验证：`repro_scroll_chapter_switch.mjs`、`repro_chapter_pos.mjs`（复现→修复后转 PASS）、`verify_three_fixes.mjs`，全通过。
+
+### 首次进朗读面板卡顿优化（v2.6）
+- 瓶颈：`/prebuilt/list` 每次全盘 `os.walk` + 逐音频 `getsize`/读魔数，单次约 900ms / 200KB；进面板时 `aggregate()`、`remoteVoice()`、`load()`、`status()` 各调一次，手机上经 WiFi 更慢。
+- 服务端：`PrebuiltManager.list_books()` 加目录签名缓存（manifest 的 mtime/size + 目录项数），预合成写入或删书时签名变化自动失效，另有 2 秒 TTL 兜底。实测热请求 900ms → 10ms。
+- 前端：`prebuilt.js` 给 `list`/`manifestAll`/`aggregate` 加短 TTL(2s) 去重与在途请求复用，本地服务查询加 1.5 秒超时（连不上时快速降级，不再干等系统超时）；`app.js` 给 `getUnitsForChapter` 加按书按章缓存，进面板取章单元由 135 次降到接近 0。
+- 验证：`verify_cache_logic.mjs`（去重/超时/过期全 PASS）、`perf_ai_panel.mjs`（aggregate 917ms → 0.2ms）、`verify_marks_after_cache.mjs`（已读黄标 2 + 预合成绿线 2 正确显示）。
+- 进面板卡顿进一步修复：`prebuilt.js` 的 `normMatch()` 加繁简归一结果缓存，`buildIndex()` 对同一清单对象 + 音色跳过重复建索引（3000 句首次索引约 1.2s → 重复 35ms）。
+- **预合成与 AI 服务解耦（电脑端）**：exe 自带 8765 服务新增 `/api/prebuilt/manifests`（递归扫描 `tts/cache/prebuilt` 下所有 `manifest.json` 原样返回，C++ 只做文件传输不解析 JSON）和 `/api/prebuilt/audio?hash=`（按 hash 递归找音频、按魔数返回 MIME）。前端 `isDesktopShell()` 时清单/音频读取全走 8765，在 JS 端解析并合并（多音色直接并 entries）；手机端仍走 8766 远程。`tts.js` 的 `speakWithLocalAi()` 在预合成命中时不再因 `localAiReady=false` 探测而降级系统语音。这样 8766 不启动、模型没加载完，预合成音频照常显示与朗读。验证 `verify_prebuilt_decouple.mjs`：模拟 WebView2 壳 + 8766 死端口，list/manifestAll/audio/命中判定全 PASS。
+- 注意：新 exe 需在阅读器关闭后才能覆盖 `dist/windows/LocalReader.exe`（运行中会被占用）；重启阅读器即启用新路由。
+
 ## 支持格式
 
 TXT、EPUB、PDF、MOBI / AZW3。支持分页阅读与滚动阅读两种模式。
@@ -238,4 +261,4 @@ TXT、EPUB、PDF、MOBI / AZW3。支持分页阅读与滚动阅读两种模式�
 - 修改 `tts/tts_server.py` 后同步到 `dist/windows/tts/tts_server.py`，并通过 `py_compile` 校验；改后端接口时确认 `reader/js/prebuilt.js` 的调用保持一致。
 - 修改 `win/HttpServer.cpp` 或 `win/main.cpp` 后必须重新运行 `win/一键构建.bat` 并把生成的 exe 同步到 `dist/windows/`（若旧 exe 正在运行导致 copy 报「另一个程序正在使用此文件」，先结束 `LocalReader.exe` 再重新构建或手动复制 `bin\Release\LocalReader.exe`；启动脚本仍会处理遗留的 `LocalReader.new.exe`）。`app.rc` 的版本信息字符串必须带 `\0` 结尾，否则 rc.exe 报 RC2133。真实书库在 `dist/windows/library`，构建脚本不会用根目录的测试 `library/` 覆盖它。
 - 前端新增 JS 模块时记得在 `reader/index.html` 引入，并同步三端（当前新增 `js/prebuilt.js`，位于 `settings.js` 之后、`tts.js` 之前）。
-- APK 按需导出：根目录 `一键导出APK.bat` 会设置 JDK/SDK 路径、clean 重建签名包，并复制到 `android/app.apk` 与 `dist/android/Reader.apk`；当前为 v1.88（versionCode 89）。构建时若报 asset duplicate，先 clean 再构建即可。按用户约定，导出只需后台启动构建脚本，不必等待它跑完；一般都会成功。
+- APK 按需导出：根目录 `一键导出APK.bat` 会设置 JDK/SDK 路径、clean 重建签名包，并复制到 `android/app.apk` 与 `dist/android/Reader.apk`；当前为 v2.4（versionCode 105）。构建时若报 asset duplicate，先 clean 再构建即可。按用户约定，导出只需后台启动构建脚本，不必等待它跑完；一般都会成功。

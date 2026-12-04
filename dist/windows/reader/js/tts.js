@@ -21,7 +21,9 @@ window.TTS = (function () {
   let cachedVoices = [];
   let localAiReady = false;
   let localAiChecked = false;
+  let localAiHealth = null;
   let localAiRetryTimer = null;
+  let enginePollTimer = null;
   let lastDiagError = '';
   let lastRetryLogAt = 0;
 
@@ -92,6 +94,10 @@ window.TTS = (function () {
       // 探测未完成时先按 AI 处理：speakWithLocalAi 会等待探测结果再决定用 AI 还是回退。
       // 否则页面刚打开时的一点朗读会直接落到系统语音，之后再也不会尝试 AI。
       if (localAiReady || !localAiChecked) return 'local-ai';
+      // 勾选「强制用当前音色」时预合成被跳过，必须等本地 AI 服务就绪。
+      // 若此时 health 探测失败过一次就回退 windows 系统语音，电脑没中文语音包
+      // 时表现为「既没加载提示、又完全没声音」。继续按 local-ai 走等待合成。
+      if (Settings.get().forceFreshVoice === true) return 'local-ai';
       if (isWebViewWin()) return 'windows';
       if (window.AndroidTTS) return 'android';
       return 'system';
@@ -101,6 +107,38 @@ window.TTS = (function () {
     if (selected === 'android' && window.AndroidTTS) return 'android';
     if (selected === 'ai' && Settings.get().aiUrl) return 'ai';
     return 'system';
+  }
+
+  // GPT 音色与 Kokoro 音色的模型是分开加载的：OpenAI 音色按需拉起 9880/9883，
+  // 其余音色才用 Kokoro。前端据此显示「正在加载语音引擎…」，也避免预热时误加载模型。
+  function isGptVoice(voice) {
+    return String(voice || '').indexOf('gpt_') === 0;
+  }
+  function engineReadyFor(voice) {
+    if (!isGptVoice(voice)) return !!localAiReady;
+    const h = localAiHealth || {};
+    return voice === 'gpt_shijuju' ? !!h.gptV4Ready : !!h.gptReady;
+  }
+
+  // 模型未就绪时先把状态栏改成加载提示；合成请求在服务端会等待模型加载完成。
+  // 加载期间每 2 秒问一次 /health，就绪后再恢复「朗读中」。
+  function notifyEngineLoading(voice) {
+    if (!isGptVoice(voice) || engineReadyFor(voice)) return;
+    callbacks.onStatus('正在加载语音引擎…');
+    if (enginePollTimer) return;
+    enginePollTimer = setInterval(() => {
+      fetch(localAiBase() + '/health', { method: 'GET' })
+        .then(resp => { if (!resp.ok) throw new Error('health'); return resp.json(); })
+        .then(h => {
+          localAiHealth = h;
+          if (engineReadyFor(voice) || !playing) {
+            clearInterval(enginePollTimer);
+            enginePollTimer = null;
+            if (playing && !paused) callbacks.onStatus('朗读中');
+          }
+        })
+        .catch(() => { /* 服务短暂不可用不影响朗读重试 */ });
+    }, 2000);
   }
 
   // 探测本地 AI 语音服务是否可用。
@@ -113,6 +151,7 @@ window.TTS = (function () {
         return resp.json().then(data => {
           localAiReady = !!(data && data.ok);
           localAiChecked = true;
+          localAiHealth = data;
           diag('INFO', '探测 ' + url + ' 成功: ' + JSON.stringify(data).slice(0, 300));
           if (localAiReady && engine() === 'local-ai') requestVoices();
           if (localAiReady) { stopLocalAiRetry(); prewarm(); }
@@ -139,6 +178,7 @@ window.TTS = (function () {
         .then(data => {
           if (data && data.ok) {
             localAiReady = true;
+            localAiHealth = data;
             stopLocalAiRetry();
             if (engine() === 'local-ai') requestVoices();
             diag('INFO', '后台重试探测成功，AI 自然语音已就绪');
@@ -276,11 +316,23 @@ window.TTS = (function () {
 
   // 预合成缓冲：播放当前句时后台连续合成后面几句，句间无需等待接口返回
   const audioCache = new Map();
-  // 实时朗读向前预合成 5 句（共 6 句在手），缓存再留几句余量。
-  // 本地 AI 合成一句要几百毫秒，只预取 2 句时网络/服务稍慢就会在句间卡住；
-  // 6 句约几 MB 音频，内存代价很小，足够跨过一次服务抖动。
-  const PREFETCH_AHEAD = 5;
-  const AUDIO_CACHE_KEEP = PREFETCH_AHEAD + 4;
+  // 实时朗读向前预合成的句数：按后面几句的累计字数动态决定。
+  // 固定 5 句时，若连续几句都很短（如「嗯。」「好的。」），5 句音频加起来
+  // 才几秒，来不及撑到下一批合成，句间就会卡。短句多预取几句、长句保持 5 句。
+  const PREFETCH_MIN_AHEAD = 5;    // 至少 5 句，覆盖一次服务抖动
+  const PREFETCH_MAX_AHEAD = 14;   // 全是极短句时也别无限预取
+  const PREFETCH_TARGET_CHARS = 90; // 累计约 90 字（≈5 句正常长度）即够
+  let audioCacheKeep = PREFETCH_MIN_AHEAD + 4;  // 随实际预取数放宽，别提前清掉
+
+  // 从 fromIndex 之后要预取几句：累计到目标字数，同时夹在 [MIN, MAX] 之间。
+  function prefetchAheadCount(fromIndex) {
+    let chars = 0, n = 0;
+    for (let i = fromIndex + 1; i < units.length && n < PREFETCH_MAX_AHEAD; i++, n++) {
+      chars += String((units[i] && units[i].text) || '').length;
+      if (chars >= PREFETCH_TARGET_CHARS && n >= PREFETCH_MIN_AHEAD) break;
+    }
+    return Math.max(PREFETCH_MIN_AHEAD, Math.min(PREFETCH_MAX_AHEAD, n || PREFETCH_MIN_AHEAD));
+  }
 
   // 整本书预合成：当前书/音色的 manifest，命中则直接播本地 MP3，不再实时合成
   let prebuiltManifest = null;
@@ -387,10 +439,10 @@ window.TTS = (function () {
   function pruneAudioCache() {
     try {
       const keys = Array.from(audioCache.keys());
-      if (keys.length <= AUDIO_CACHE_KEEP) return;
+      if (keys.length <= audioCacheKeep) return;
       keys.forEach(key => {
         const n = parseInt(key.split('|')[0], 10);
-        if (n < index - 1 || n > index + AUDIO_CACHE_KEEP) {
+        if (n < index - 1 || n > index + audioCacheKeep) {
           const entry = audioCache.get(key);
           releaseAudioEntry(entry);
           audioCache.delete(key);
@@ -430,7 +482,7 @@ window.TTS = (function () {
           entry.prebuilt = true;
           entry.duration = (prebuiltManifest.entries[h] || {}).duration;
           pruneAudioCache();
-          diag('INFO', '第 ' + i + ' 句命中整本书预合成音频，直接播放本地 MP3');
+          diag('INFO', '第 ' + i + ' 句预合成音频已就绪（本地 MP3，缓存待播）');
           return entry;
         })
         .catch(err => {
@@ -480,23 +532,38 @@ window.TTS = (function () {
     return entry.promise;
   }
 
-  // 连续预取后两句：当前句合成请求发出后立刻按 下一句 → 下下句 的顺序后台合成，
-  // 不等当前句播放，句间无需等待接口返回。
+  // 这句是否有可直接播放的预合成音频。手机端引擎是 android，但预合成音频
+  // 与引擎无关，照样可以提前取到缓存里。
+  function canPrefetchAudio(i) {
+    const u = units[i];
+    return !!(u && prefersPrebuilt() && hasPrebuilt(u.text, u.legacyText));
+  }
+
+  // 连续预取后几句：当前句开始播放后就按 下一句 → 下下句 的顺序后台备好音频，
+  // 不等当前句播完，句间无需等待接口/IndexedDB 读取。
   function prefetchNext() {
-    if (engine() !== 'local-ai' || !localAiReady) return;
+    // 本地 AI 可以预取实时合成；其它引擎（手机）只预取预合成音频。
+    const aiOkay = engine() === 'local-ai' && localAiReady;
+    const pbOkay = prefersPrebuilt() && !!prebuiltManifest;
+    if (!aiOkay && !pbOkay) return;
     const onlyCurrent = !!(Settings.get && Settings.get().onlyCurrentChapter);
     const cur = units[index];
-    for (let step = 1; step <= PREFETCH_AHEAD; step += 1) {
+    const ahead = prefetchAheadCount(index);
+    audioCacheKeep = Math.max(audioCacheKeep, ahead + 4);
+    for (let step = 1; step <= ahead; step += 1) {
       const next = index + step;
       if (next >= units.length) break;
       // 只读当前章时不提前合成下一章，省算力也避免读到章外
       if (onlyCurrent && cur && units[next] && cur.chapter !== undefined &&
           units[next].chapter !== undefined && cur.chapter !== units[next].chapter) break;
       if (audioCache.has(audioCacheKey(next))) continue;
+      // 手机端绝不因预取触发实时 AI 合成，只取已经存在的本地 MP3。
+      if (!aiOkay && !canPrefetchAudio(next)) continue;
       prepareAudio(next).then(() => {
-        diag('INFO', '已预合成第 ' + next + ' 句（提前 ' + step + ' 句），可无缝衔接');
+        diag('INFO', (canPrefetchAudio(next) ? '已预取预合成音频' : '已预合成') +
+          '第 ' + next + ' 句（提前 ' + step + ' 句），可无缝衔接');
       }).catch(err => {
-        diag('WARN', '预合成第 ' + next + ' 句失败: ' + errText(err));
+        diag('WARN', '预取第 ' + next + ' 句失败: ' + errText(err));
       });
     }
   }
@@ -504,13 +571,20 @@ window.TTS = (function () {
   // 首句预热：打开书籍/恢复位置、或 AI 服务就绪后，按 当前句 → 下一句 → 下下句
   // 顺序提前合成三句。这样点“开始朗读”时第一句直接命中缓存，不必现等模型合成。
   function prewarm(startIndex) {
-    if (playing || engine() !== 'local-ai' || !localAiReady || !units.length) return;
+    if (playing || !units.length) return;
+    // 本地 AI 可预热实时合成；手机端只预热已经下载好的预合成音频。
+    const aiOkay = engine() === 'local-ai' && localAiReady;
+    const pbOkay = prefersPrebuilt() && !!prebuiltManifest;
+    if (!aiOkay && !pbOkay) return;
+    const warmVoice = Settings.get().ttsVoice;
     const base = (typeof startIndex === 'number') ? startIndex : index;
     // 当前句优先，再依次下一句、下下句
     const order = [base];
     const onlyCurrent = !!(Settings.get && Settings.get().onlyCurrentChapter);
     const baseUnit = units[base];
-    for (let step = 1; step <= PREFETCH_AHEAD; step += 1) {
+    const ahead = prefetchAheadCount(base);
+    audioCacheKeep = Math.max(audioCacheKeep, ahead + 4);
+    for (let step = 1; step <= ahead; step += 1) {
       if (base + step >= units.length) break;
       if (onlyCurrent && baseUnit && units[base + step] && baseUnit.chapter !== undefined &&
           units[base + step].chapter !== undefined && baseUnit.chapter !== units[base + step].chapter) break;
@@ -518,6 +592,12 @@ window.TTS = (function () {
     }
     order.forEach((n, pos) => {
       if (audioCache.has(audioCacheKey(n))) return;
+      const prebuiltHit = canPrefetchAudio(n);
+      // 手机端没有实时合成能力，没预合成的句子留给安卓系统语音，别去请求 8766。
+      if (!aiOkay && !prebuiltHit) return;
+      // 打开书就预热本来是好事，但 GPT 音色会因此把模型拉进显存；
+      // 用户还没点朗读就占几 GB，这里跳过，等真正朗读时再按需加载。
+      if (aiOkay && !prebuiltHit && isGptVoice(warmVoice) && !engineReadyFor(warmVoice)) return;
       prepareAudio(n).then(() => {
         diag('INFO', '预热第 ' + n + ' 句完成（顺序 ' + (pos + 1) + '/' + order.length + '）');
       }).catch(err => {
@@ -543,7 +623,9 @@ window.TTS = (function () {
     prebuiltFailed.clear();
     refreshPrebuilt(true);
     if (!playing) return;
-    if (engine() !== 'local-ai' || !localAiReady) return;
+    // 手机端没有实时合成，但切音色后仍要把新音色的预合成音频提前备好。
+    if ((engine() !== 'local-ai' || !localAiReady) &&
+        (!prefersPrebuilt() || !prebuiltManifest)) return;
     diag('INFO', '音色切换为 ' + Settings.get().ttsVoice + '，已丢弃旧预合成并按新音色渲染下一句');
     prefetchNext();
   }
@@ -578,14 +660,27 @@ window.TTS = (function () {
 
   function speakWithLocalAi(unit, id) {
     const settings = Settings.get();
-    if (!localAiReady) {
-      // 服务可能还在加载模型，先探测一次；就绪则用 AI，否则回退
-      return checkLocalAi().then(ok => {
-        if (!playing || id !== String(currentId)) return;
-        if (ok && engine() === 'local-ai') speakWithLocalAi(unit, id);
-        else fallbackWithNotice(unit, id);
-      });
+    // 预合成音频是本地文件（电脑端走 exe 自带 8765），不依赖 8766 合成服务。
+    // 命中预合成时即使 8766 没起/模型没加载，也照常播放，绝不降级到系统语音。
+    const prebuiltHit = hasPrebuilt(unit.text, unit.legacyText) && prefersPrebuilt();
+    if (!localAiReady && !prebuiltHit) {
+      // 没有预合成兜底（尤其勾选了「强制用当前音色」），8766 可能正在启动。
+      // 先显示加载提示，再等服务就绪后合成；只有服务确实起不来才回退系统语音。
+      // 直接回退会既没提示、又在没中文语音包的电脑上完全没声音。
+      notifyEngineLoading(settings.ttsVoice);
+      if (!localAiChecked) {
+        // 第一次还没探测过：立刻探测一次，成功就重试本句。
+        return checkLocalAi().then(ok => {
+          if (!playing || id !== String(currentId)) return;
+          if (ok) speakWithLocalAi(unit, id);
+          else waitForLocalAiThenSpeak(unit, id);
+        });
+      }
+      // 已经探测过且失败：后台重试定时器在跑，这里也等它就绪，不再静默回退。
+      return waitForLocalAiThenSpeak(unit, id, window.__readerAiWaitMs);
     }
+    // 预合成命中不经过合成引擎；只有真的要走 GPT 模型且模型未就绪时才提示加载。
+    if (!prebuiltHit) notifyEngineLoading(settings.ttsVoice);
     const currentIndex = index;
     diag('INFO', '请求本地 AI 合成第 ' + currentIndex + ' 句 voice=' + settings.ttsVoice +
       ' rate=' + settings.rate + ' pitch=' + settings.pitch + ' 文本长度=' + String(unit.text || '').length);
@@ -628,6 +723,30 @@ window.TTS = (function () {
       .trim();
     if (s.length > 80) s = s.slice(0, 80) + '…';
     return s;
+  }
+
+  // 8766 还没起来时不要静默回退：等服务就绪后重讲本句。
+  // 超时（默认 90 秒，覆盖 GPT 冷启动）后才回退系统语音，避免永久卡住。
+  let aiWaitTimer = null;
+  function waitForLocalAiThenSpeak(unit, id, deadlineMs) {
+    const deadline = Date.now() + (deadlineMs || 90000);
+    const tick = () => {
+      if (!playing || id !== String(currentId)) return;
+      if (localAiReady) {
+        clearInterval(aiWaitTimer); aiWaitTimer = null;
+        speakWithLocalAi(unit, id);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        clearInterval(aiWaitTimer); aiWaitTimer = null;
+        fallbackWithNotice(unit, id, '本地语音服务启动超时');
+        return;
+      }
+      checkLocalAi();
+    };
+    clearInterval(aiWaitTimer);
+    aiWaitTimer = setInterval(tick, 2000);
+    tick();
   }
 
   function fallbackWithNotice(unit, id, reason) {
@@ -720,11 +839,17 @@ window.TTS = (function () {
         legacySkip = n;
         if (n) diag('INFO', '第 ' + index + ' 句用旧断句音频（原文整句），播完跳过后续 ' + n + ' 个拆出的短句');
       }
+      // 手机从 IndexedDB 读一句预合成音频要百毫秒级；不等当前句播完就先备好
+      // 后几句，句间才能像电脑一样无缝衔上。
+      if (playing && id === String(currentId)) prefetchNext();
       prepareAudio(currentIndex)
         .then(entry => {
           if (!playing || id !== String(currentId)) return;
           if (paused) return; // 暂停期间只缓存，恢复时从缓存播放
           diag('INFO', '第 ' + currentIndex + ' 句命中整本书预合成，优先播放本地 MP3（不经 AI 服务）');
+          // 明确告诉用户这句用的是本地预合成音频，不是当前音色实时合成，
+          // 免得听起来像「换了音色却没生效」而分不清到底有没有用上预合成。
+          if (callbacks.onStatus) callbacks.onStatus('朗读中 · 预合成');
           return playPreparedAudio(entry, id);
         })
         .catch(err => {
@@ -734,6 +859,8 @@ window.TTS = (function () {
         });
       return;
     }
+    // 未命中预合成：这句是实时合成/系统语音，状态别残留上一句的「预合成」。
+    if (callbacks.onStatus) callbacks.onStatus('朗读中');
     const mode = engine();
     if (mode === 'local-ai') speakWithLocalAi(unit, id);
     else if (mode === 'windows') speakWithWindows(unit, id);
@@ -829,6 +956,8 @@ window.TTS = (function () {
   function stop() {
     playing = false;
     paused = false;
+    if (enginePollTimer) { clearInterval(enginePollTimer); enginePollTimer = null; }
+    if (aiWaitTimer) { clearInterval(aiWaitTimer); aiWaitTimer = null; }
     // 播放代次 +1：让上一次 play 里还在等预合成清单的回调作废，
     // 避免紧接着又点开始时两次回调一起 speakCurrent 抢游标。
     playGeneration += 1;
@@ -1009,9 +1138,24 @@ window.TTS = (function () {
     getVoices: () => cachedVoices,
     checkLocalAi,
     localAiReady: () => localAiReady,
+    // 供预合成面板判断模型是否已就绪（只读，不触发加载）
+    engineState: () => ({
+      gptReady: !!(localAiHealth && localAiHealth.gptReady),
+      gptV4Ready: !!(localAiHealth && localAiHealth.gptV4Ready),
+      gptLoading: !!(localAiHealth && localAiHealth.gptLoading),
+      kokoroReady: !!(localAiHealth && localAiHealth.kokoroReady)
+    }),
     runDiagnostics,
     getLog,
     state: () => ({ playing, paused, index, total: units.length, engine: engine() }),
+    getPrebuiltState: () => ({
+      hasManifest: !!prebuiltManifest,
+      entries: prebuiltManifest ? Object.keys(prebuiltManifest.entries || {}).length : 0,
+      voice: prebuiltManifest && prebuiltManifest.voice,
+      key: prebuiltKey,
+      failedCount: prebuiltFailed.size,
+      prebuiltVoice: prebuiltVoice()
+    }),
     // 按「当前分句」口径统计朗读队列里有多少句已有预合成音频（跨音色、含旧分句回退）。
     // 返回 {covered, total}；total 为当前已装载的朗读单元数。用于状态显示，
     // 避免直接拿磁盘所有音色/历史分句的音频并集当分子导致「1767/702」这种错乱数字。
