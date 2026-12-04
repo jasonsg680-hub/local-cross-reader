@@ -9,18 +9,38 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body data-theme="dark">
+<svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true">
+<symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></symbol>
+<symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 5v.6"/></symbol>
+<symbol id="i-copy" viewBox="0 0 16 16"><rect x="3" y="3" width="9" height="9" rx="1.5"/><path d="M5.5 13h7a1.5 1.5 0 001.5-1.5v-7"/></symbol>
+<symbol id="i-fit" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M2.5 6.5h11"/></symbol>
+<symbol id="i-menu" viewBox="0 0 16 16"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></symbol>
+<symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.5l7 4.5-7 4.5z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 16 16"><path d="M5 3.5h2v9H5zM9 3.5h2v9H9z"/></symbol>
+<symbol id="i-fast" viewBox="0 0 16 16"><path d="M2.5 4l5 4-5 4zM8.5 4l5 4-5 4z"/></symbol>
+<symbol id="i-book" viewBox="0 0 16 16"><path d="M8 4c-1.5-1.2-3.5-1.5-5.5-1v9c2-.5 4-.2 5.5 1 1.5-1.2 3.5-1.5 5.5-1v-9c-2-.5-4-.2-5.5 1zM8 4v9"/></symbol>
+<symbol id="i-shelf" viewBox="0 0 16 16"><path d="M2.5 3.5h4v9h-4zM9.5 3.5h4v9h-4z"/></symbol>
+<symbol id="i-toc" viewBox="0 0 16 16"><path d="M3 2.5h10v11H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></symbol>
+<symbol id="i-voice" viewBox="0 0 16 16"><path d="M2.5 6.5h2.5l3.5-3v9l-3.5-3H2.5zM11 5.5a3.5 3.5 0 010 5M12.8 3.8a6 6 0 010 8.4"/></symbol>
+<symbol id="i-bookmark" viewBox="0 0 16 16"><path d="M4.5 2.5h7v11l-3.5-2.5-3.5 2.5z"/></symbol>
+<symbol id="i-history" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></symbol>
+<symbol id="i-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></symbol>
+<symbol id="i-sync" viewBox="0 0 16 16"><path d="M3 6a5 5 0 018.5-2M13 10a5 5 0 01-8.5 2"/><path d="M11.5 1.5V4h-2.5M4.5 14.5V12H7"/></symbol>
+<symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M3 13h10"/></symbol>
+<symbol id="i-upload" viewBox="0 0 16 16"><path d="M8 11.5v-8M4.5 6.5L8 3l3.5 3.5M3 13h10"/></symbol>
+</svg>
 <div id="app">
   <header id="toolbar">
-    <button class="icon-btn" id="btn-sidebar" title="显示/隐藏侧栏">☰</button>
+    <button class="icon-btn" id="btn-sidebar" title="显示/隐藏侧栏"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
     <div class="book-title" id="book-title">未打开书籍</div>
     <div class="toolbar-spacer"></div>
-    <button class="tool-btn" id="btn-search" title="搜索书中文字"><span class="tool-ico">🔍</span><span class="tool-label">搜索</span></button>
-    <button class="tool-btn" id="btn-info" title="消息记录"><span class="tool-ico">ⓘ</span><span class="tool-label">消息</span><span class="info-dot" hidden></span></button>
-    <button class="tool-btn" id="btn-copy" title="复制正文（本屏 / 本章）" aria-pressed="false"><span class="tool-ico">⧉</span><span class="tool-label">复制</span></button>
+    <button class="tool-btn" id="btn-search" title="搜索书中文字"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></span><span class="tool-label">搜索</span></button>
+    <button class="tool-btn" id="btn-info" title="消息记录"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span><span class="tool-label">消息</span><span class="info-dot" hidden></span></button>
+    <button class="tool-btn" id="btn-copy" title="复制正文（本屏 / 本章）" aria-pressed="false"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="tool-label">复制</span></button>
     <button class="tool-btn" id="btn-look" title="阅读设置（字号 / 行距 / 主题），边调边看效果" aria-pressed="false"><span class="tool-ico">Aa</span><span class="tool-label">设置</span></button>
-    <button class="tool-btn mobile-only" id="btn-mobile-play" title="播放/暂停朗读"><span class="tool-ico">▶</span></button>
-    <button class="tool-btn mobile-speed-btn" id="btn-speed" title="播放倍速（只改播放速度，不重合成）"><span class="tool-ico">⏩</span><span class="tool-label">倍速</span></button>
-    <button class="tool-btn win-only" id="btn-fit-window" title="窗口贴合：上方贴紧屏幕、下方贴任务栏、宽度占屏 66%"><span class="tool-ico">⊞</span><span class="tool-label">贴合窗口</span></button>
+    <button class="tool-btn mobile-only" id="btn-mobile-play" title="播放/暂停朗读"><span class="tool-ico"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg></span></button>
+    <button class="tool-btn mobile-speed-btn" id="btn-speed" title="播放倍速（只改播放速度，不重合成）"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fast"/></svg></span><span class="tool-label">倍速</span></button>
+    <button class="tool-btn win-only" id="btn-fit-window" title="窗口贴合：上方贴紧屏幕、下方贴任务栏、宽度占屏 66%"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fit"/></svg></span><span class="tool-label">贴合窗口</span></button>
     <input type="file" id="file-input" accept=".txt,.epub,.pdf,.mobi,.azw3,text/plain,application/epub+zip,application/pdf" multiple hidden>
   </header>
 
@@ -93,14 +113,14 @@
         <div class="ai-sticky-top">
         <div class="panel-head"><span>AI 朗读</span><span id="tts-status" class="badge">就绪</span></div>
         <div class="ai-controls">
-          <button class="play-btn" id="tts-playpause">▶ 开始朗读</button>
+          <button class="play-btn" id="tts-playpause"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg><span class="js-ttslabel">开始朗读</span></button>
           <button class="ctrl-btn" id="tts-stop">⏹ 停止</button>
         </div>
         <div class="ai-step-row">
           <button class="ctrl-btn" id="tts-prev" title="跳到上一句并朗读">⏮ 上一句</button>
           <button class="ctrl-btn" id="tts-next" title="跳到下一句并朗读">下一句 ⏭</button>
         </div>
-        <label class="auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本章</span></label>
+        <label class="check auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本章</span></label>
         <div class="speed-control desktop-speed-row" title="只改变播放速度，不重合成、不改音色">
           <div class="speed-control-head"><span>播放加速</span><span id="playback-rate-val" class="val">1.0x</span></div>
           <input type="range" id="playback-rate" min="50" max="300" step="5">
@@ -112,7 +132,7 @@
         </div>
         <!-- 朗读进度条已移除（用户不需要）：JS 里对 #tts-progress-bar 的写入均做了空值保护 -->
         <details class="prebuilt-block" id="prebuilt-details">
-          <summary class="prebuilt-summary"><span class="desktop-label">整本书预合成（电脑 GPU 批量转 MP3，手机可直接播）</span><span class="mobile-label">预合成与下载（当前书）</span><span id="prebuilt-mini-status" class="badge"></span></summary>
+          <summary class="fold-summary"><span class="desktop-label">预合成</span><span class="mobile-label">预合成</span><span id="prebuilt-mini-status" class="badge" title="预合成状态：已完成表示本书音频已全部生成，手机端可直接下载播放"></span></summary>
           <div class="details-body">
           <div class="chapter-picker">
             <div class="chapter-picker-head">
@@ -175,11 +195,11 @@
           </div>
         </details>
         <details class="tts-settings">
-          <summary>朗读设置（语音引擎 / 音色 / 语速 / 音调 / 模型）</summary>
+          <summary class="fold-summary">朗读设置</summary>
           <div class="details-body">
           <div class="settings-group">
             <div class="model-manager-entry win-only" id="model-manager-entry">
-              <button class="mini-btn" id="btn-model-manager" title="打开语音模型下载器：下载模型、检查是否安装正确、暂停/继续下载">⬇ 安装 / 检查语音模型</button>
+              <button class="mini-btn" id="btn-model-manager" title="打开语音模型下载器：下载模型、检查是否安装正确、暂停/继续下载"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>安装 / 检查语音模型</button>
               <span id="model-manager-status" class="badge">—</span>
             </div>
             <label>语音引擎
@@ -188,7 +208,7 @@
             <div class="mobile-only" id="android-tts-hint">手机上统一使用「系统语音」（安卓自带的文字转语音，可离线）；浏览器语音、Windows 语音和 AI 语音只在电脑端有效。没声音时先点下面的测试按钮检查中文语音包。</div>
             <button class="mini-btn mobile-only" id="btn-test-android-tts">测试系统语音</button>
             <label>音色 <select id="set-tts-voice"></select></label>
-            <label class="auto-sync-toggle" for="set-force-fresh-voice"><input type="checkbox" id="set-force-fresh-voice"><span>已有预合成也用当前新音色朗读（勾选后忽略预合成，改用实时合成）</span></label>
+            <label class="check auto-sync-toggle" for="set-force-fresh-voice"><input type="checkbox" id="set-force-fresh-voice"><span>已有预合成也用当前新音色朗读（勾选后忽略预合成，改用实时合成）</span></label>
             <label id="row-set-rate">语速 <span id="set-rate-val" class="val"></span><input type="range" id="set-rate" min="50" max="200" step="5"><span id="set-rate-cap" class="cap-hint"></span></label>
             <label id="row-set-pitch">音调 <span id="set-pitch-val" class="val"></span><input type="range" id="set-pitch" min="50" max="150" step="5"><span id="set-pitch-cap" class="cap-hint"></span></label>
             <label class="stack server-only">本地 AI 语音服务地址（桌面端默认 localhost）
@@ -207,8 +227,8 @@
 
       <section class="panel" data-panel="sync">
         <div class="panel-head"><span>双端同步</span><span id="sync-status" class="badge">未连接</span></div>
-        <label class="auto-sync-toggle"><input type="checkbox" id="set-auto-sync" checked><span>自动同步进度与书签</span></label>
-        <label class="auto-sync-toggle mobile-only"><input type="checkbox" id="set-auto-download" checked><span>自动下载新预合成音频</span></label>
+        <label class="check auto-sync-toggle"><input type="checkbox" id="set-auto-sync" checked><span>自动同步进度与书签</span></label>
+        <label class="check auto-sync-toggle mobile-only"><input type="checkbox" id="set-auto-download" checked><span>自动下载新预合成音频</span></label>
         <details class="sync-advanced">
           <summary>连接设置（自动连上后一般不用展开）</summary>
           <div class="sync-advanced-body">
@@ -249,7 +269,7 @@
         <div id="content"></div>
         <div id="custom-scrollbar" aria-hidden="true"><div class="thumb"></div></div>
         <div id="empty-state">
-          <div class="empty-icon">📖</div>
+          <div class="empty-icon"><svg class="ico-lg" aria-hidden="true"><use href="#i-book"/></svg></div>
           <div>从书架选择一本书，或点击「导入」添加 TXT / EPUB / PDF</div>
         </div>
       </div>
@@ -259,10 +279,10 @@
       </div>
     </main>
   </div>
-  <button id="selection-read-btn" class="selection-read-btn">▶ 从这里朗读</button>
+  <button id="selection-read-btn" class="selection-read-btn"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>从这里朗读</button>
 
   <div id="speed-float" class="speed-float hidden" aria-label="音频播放加速">
-    <div class="speed-float-head"><button id="speed-float-play" title="播放 / 暂停">▶</button><span class="speed-float-grip" title="按住拖动可移动控制台">⠿ 播放加速</span><button id="speed-float-close" title="收起调速窗">×</button></div>
+    <div class="speed-float-head"><button id="speed-float-play" title="播放 / 暂停"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg></button><span class="speed-float-grip" title="按住拖动可移动控制台">⠿ 播放加速</span><button id="speed-float-close" title="收起调速窗">×</button></div>
     <div class="speed-float-row">
       <input type="range" id="float-playback-rate" min="50" max="300" step="5">
       <span id="float-playback-rate-val" class="val">1.0x</span>
@@ -275,11 +295,11 @@
     </div>
     <div class="copy-float-body">
       <button class="copy-option" id="copy-menu-visible">
-        <span class="copy-option-title">⧉ 复制本屏</span>
+        <span class="copy-option-title"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>复制本屏</span>
         <span class="copy-option-sub">只复制当前窗口可见的内容</span>
       </button>
       <button class="copy-option" id="copy-menu-chapter">
-        <span class="copy-option-title">⧉ 复制本章</span>
+        <span class="copy-option-title"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>复制本章</span>
         <span class="copy-option-sub">复制当前章节全文</span>
       </button>
     </div>
@@ -320,29 +340,39 @@
           <option value="utf-16le">UTF-16LE</option>
         </select>
       </label>
-      <label class="auto-sync-toggle"><input type="checkbox" id="set-simplified"><span>正文转简体（繁体书显示为简体，重新打开生效）</span></label>
+      <label class="check auto-sync-toggle"><input type="checkbox" id="set-simplified"><span>正文转简体（繁体书显示为简体，重新打开生效）</span></label>
     </div>
   </div>
 
   <div id="more-sheet" class="more-sheet hidden">
-    <button data-panel="bookmarks"><span>🔖</span>书签</button>
-    <button data-panel="history"><span>🕘</span>历史</button>
-    <button data-panel="settings"><span>⚙</span>设置</button>
-    <button data-panel="sync"><span>⇅</span>同步</button>
-    <button id="btn-app-update" class="mobile-only"><span>⬆</span>检查更新</button>
+    <button data-panel="bookmarks"><span><svg class="ico" aria-hidden="true"><use href="#i-bookmark"/></svg></span>书签</button>
+    <button data-panel="history"><span><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg></span>历史</button>
+    <button data-panel="settings"><span><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg></span>设置</button>
+    <button data-panel="sync"><span><svg class="ico" aria-hidden="true"><use href="#i-sync"/></svg></span>同步</button>
+    <button id="btn-app-update" class="mobile-only"><span><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span>检查更新</button>
   </div>
 
   <div id="update-dialog" class="update-dialog hidden">
     <div class="update-card">
       <div class="update-head">
-        <span>⬆ 检查更新</span>
+        <span><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg>检查更新</span>
         <button id="update-close" class="update-x" title="关闭">×</button>
       </div>
       <div class="update-body">
+        <div class="update-sources" aria-label="更新来源检测结果">
+          <div class="update-source-row" id="update-src-github">
+            <span class="update-source-name">GitHub</span>
+            <span class="update-source-val" id="update-src-github-val">检测中…</span>
+          </div>
+          <div class="update-source-row" id="update-src-pc">
+            <span class="update-source-name">电脑</span>
+            <span class="update-source-val" id="update-src-pc-val">检测中…</span>
+          </div>
+        </div>
         <div class="update-versions">
           <div class="update-ver"><span>本机版本</span><strong id="update-local">—</strong></div>
           <div class="update-arrow">→</div>
-          <div class="update-ver"><span>电脑版本</span><strong id="update-remote">—</strong></div>
+          <div class="update-ver"><span>最新版本</span><strong id="update-remote">—</strong></div>
         </div>
         <div id="update-status" class="update-status">点击下方「检查更新」查看是否有新版本。</div>
         <div id="update-detail" class="update-detail hidden"></div>
@@ -358,7 +388,7 @@
   <div id="model-manager-overlay" class="mm-overlay hidden">
     <div class="mm-card">
       <div class="mm-head">
-        <span>⬇ 语音模型下载器</span>
+        <span><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>语音模型下载器</span>
         <div class="mm-head-actions">
           <button class="mm-close" id="mm-close" title="关闭">×</button>
         </div>
@@ -369,10 +399,10 @@
   </div>
 
   <nav id="bottom-nav">
-    <button data-panel="library" class="active"><span class="nav-ico">📚</span><span>书架</span></button>
-    <button data-panel="toc"><span class="nav-ico">📑</span><span>目录</span></button>
-    <button data-panel="reader"><span class="nav-ico">📖</span><span>阅读</span></button>
-    <button data-panel="ai"><span class="nav-ico">🔊</span><span>朗读</span></button>
+    <button data-panel="library" class="active"><span class="nav-ico"><svg class="ico ico-lg" aria-hidden="true"><use href="#i-shelf"/></svg></span><span>书架</span></button>
+    <button data-panel="toc"><span class="nav-ico"><svg class="ico ico-lg" aria-hidden="true"><use href="#i-toc"/></svg></span><span>目录</span></button>
+    <button data-panel="reader"><span class="nav-ico"><svg class="ico ico-lg" aria-hidden="true"><use href="#i-book"/></svg></span><span>阅读</span></button>
+    <button data-panel="ai"><span class="nav-ico"><svg class="ico ico-lg" aria-hidden="true"><use href="#i-voice"/></svg></span><span>朗读</span></button>
     <button id="nav-more"><span class="nav-ico">⋯</span><span>更多</span></button>
   </nav>
 </div>

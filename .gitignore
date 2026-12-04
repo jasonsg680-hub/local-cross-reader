@@ -63,6 +63,7 @@ android/reader.keystore
 *.jks
 *.keystore
 *.apk
+.github_token
 *.exe
 *.dll
 *.lib

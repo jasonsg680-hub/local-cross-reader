@@ -608,8 +608,12 @@
   function setTtsButtons(mode) {
     const toggle = $('#tts-playpause');
     if (toggle) {
-      const label = mode === 'play' ? '⏸ 暂停' : (mode === 'pause' ? '▶ 继续朗读' : '▶ 开始朗读');
-      if (toggle.textContent !== label) toggle.textContent = label;
+      // UI规范：图标走 SVG symbol，文字单独放 .js-ttslabel，避免 emoji 撑高按钮
+      const label = mode === 'play' ? '暂停' : (mode === 'pause' ? '继续朗读' : '开始朗读');
+      const lab = toggle.querySelector('.js-ttslabel');
+      if (lab && lab.textContent !== label) lab.textContent = label;
+      const use = toggle.querySelector('.js-playico use');
+      if (use) use.setAttribute('href', mode === 'play' ? '#i-pause' : '#i-play');
       toggle.classList.toggle('active', mode === 'play' || mode === 'pause');
     }
     const stop = $('#tts-stop');
@@ -617,12 +621,14 @@
     // 手机倍速窗里的小播放键跟着主按钮状态切换图标
     const mini = $('#speed-float-play');
     if (mini) {
-      mini.textContent = mode === 'play' ? '⏸' : '▶';
+      const use = mini.querySelector('.js-playico use');
+      if (use) use.setAttribute('href', mode === 'play' ? '#i-pause' : '#i-play');
       mini.title = mode === 'play' ? '暂停' : '播放';
     }
     const mobile = $('#btn-mobile-play');
     if (mobile) {
-      mobile.querySelector('.tool-ico').textContent = mode === 'play' ? '⏸' : '▶';
+      const use = mobile.querySelector('.js-playico use');
+      if (use) use.setAttribute('href', mode === 'play' ? '#i-pause' : '#i-play');
       mobile.title = mode === 'play' ? '暂停朗读' : (mode === 'pause' ? '继续朗读' : '开始朗读');
       mobile.classList.toggle('active', mode === 'play' || mode === 'pause');
     }
@@ -697,9 +703,30 @@
     });
   }
 
-  // 手机端「一键更新」：直接连电脑 8766 拉取 APK 版本，落后就下载并安装，
-  // 不用 adb 配对码、不用手输 IP、不用数据线。地址沿用同步用的电脑地址。
+  // 手机端「一键更新」：两个来源——GitHub Releases（公网，随时可用）与电脑 8766（局域网）。
+  // 版本号统一用整数 versionCode 比较；安装统一走原生桥接 downloadAndInstallApk(url)。
   // 全过程在专用更新界面里展示，不再走信息栏。
+  const GITHUB_RELEASES_API = 'https://api.github.com/repos/jinyu2yan/local-cross-reader/releases/latest';
+
+  // 解析 GitHub Release：从 tag_name / body 里取 versionCode，从 assets 里取 APK 下载地址。
+  // 发布脚本约定 tag 形如 v3.14-code122，body 第一行写 versionCode: 122。
+  function parseGithubRelease(release) {
+    const tag = String(release && release.tag_name || '');
+    const body = String(release && release.body || '');
+    let code = 0;
+    const m = tag.match(/code(\d+)/i) || body.match(/versionCode\s*[:：]?\s*(\d+)/i);
+    if (m) code = parseInt(m[1], 10);
+    const vm = tag.match(/v?(\d+\.\d+(?:\.\d+)?)/);
+    const name = vm ? vm[1] : tag;
+    const assets = (release && release.assets) || [];
+    const apk = assets.find(a => /\.apk$/i.test(String(a.name || '')));
+    return {
+      code: code, name: name,
+      url: apk ? apk.browser_download_url : '',
+      size: apk ? apk.size : 0, tag: tag
+    };
+  }
+
   function bindAppUpdate() {
     const btn = $('#btn-app-update');
     // 只有真正的安卓 App（有桥接）才有意义；普通浏览器里隐藏。
@@ -712,6 +739,7 @@
     const elLocal = $('#update-local'), elRemote = $('#update-remote');
     const elStatus = $('#update-status'), elDetail = $('#update-detail');
     const checkBtn = $('#update-check'), installBtn = $('#update-install');
+    const valGithub = $('#update-src-github-val'), valPc = $('#update-src-pc-val');
     let remoteInfo = null;
 
     function setStatus(text, kind) {
@@ -730,38 +758,91 @@
       if (dialog) dialog.classList.remove('hidden');
     }
     function closeDialog() { if (dialog) dialog.classList.add('hidden'); }
+    function setVal(el, text, kind) {
+      if (!el) return;
+      el.textContent = text;
+      el.className = 'update-source-val' + (kind ? ' ' + kind : '');
+    }
+    function label(remote) {
+      return (remote.sourceName || remote.source) + (remote.name ? ' ' + remote.name : '') + '（' + remote.code + '）';
+    }
+
+    // 检测 GitHub Releases：返回 {code,name,url,source,sourceName} 或抛错。
+    async function detectGithub() {
+      const resp = await fetchWithTimeout(GITHUB_RELEASES_API, 12000, {
+        cache: 'no-store', headers: { 'Accept': 'application/vnd.github+json' }
+      });
+      if (resp.status === 404) throw new Error('仓库还没有发布版本');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const release = await resp.json();
+      const r = parseGithubRelease(release);
+      if (!r.url) throw new Error('Release 未附带 APK');
+      if (!r.code) throw new Error('Release 未标注版本号');
+      return { code: r.code, name: r.name, url: r.url, source: 'github', sourceName: 'GitHub', size: r.size };
+    }
+
+    // 检测电脑 8766：返回同上结构或抛错。
+    async function detectPc() {
+      const host = (Sync.base() || '').replace(/\/+$/, '');
+      if (!host) throw new Error('未设置电脑地址');
+      const resp = await fetchWithTimeout(host + '/app-version', 8000, { cache: 'no-store' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const info = await resp.json();
+      if (!info.ok || !info.versionCode) throw new Error('电脑没有可安装 APK');
+      return { code: info.versionCode, name: info.versionName || '', url: host + '/app.apk',
+        source: 'pc', sourceName: '电脑', size: info.size || 0 };
+    }
+
+    // 两源并行检测，各自失败互不影响；取版本号最高者推荐下载。
+    async function checkAll(local) {
+      setStatus('正在同时检查 GitHub 与电脑…', 'busy');
+      setVal(valGithub, '检测中…'); setVal(valPc, '检测中…');
+      const [gh, pc] = await Promise.allSettled([detectGithub(), detectPc()]);
+      let ghR = null, pcR = null;
+      if (gh.status === 'fulfilled') { ghR = gh.value; setVal(valGithub, label(ghR)); }
+      else setVal(valGithub, '不可用（' + ((gh.reason && gh.reason.message) || gh.reason) + '）', 'fail');
+      if (pc.status === 'fulfilled') { pcR = pc.value; setVal(valPc, label(pcR)); }
+      else setVal(valPc, '不可用（' + ((pc.reason && pc.reason.message) || pc.reason) + '）', 'fail');
+
+      // 候选：版本号高于本机、且有下载地址
+      const candidates = [ghR, pcR].filter(r => r && r.url && r.code > local);
+      if (!candidates.length) {
+        const best = [ghR, pcR].filter(Boolean).sort((a, b) => b.code - a.code)[0];
+        if (best) {
+          setVal(best.source === 'github' ? valGithub : valPc, label(best), 'best');
+          if (elRemote) { elRemote.textContent = String(best.code); elRemote.classList.remove('new'); }
+          setStatus('已是最新版本，无需更新。');
+          setDetail('本机（' + local + '）已不低于 GitHub 与电脑上的版本，无需更新。');
+        } else {
+          if (elRemote) elRemote.textContent = '—';
+          setStatus('暂时无法获取版本信息。', 'error');
+          setDetail('GitHub 与电脑都连不上：GitHub 需能访问外网，电脑需开机并连同一 Wi-Fi。可稍后点「重新检查」。');
+        }
+        return;
+      }
+      // 取版本号最高者；相同则优先 GitHub（公网更稳）。
+      const best = candidates.sort((a, b) => (b.code - a.code) || (a.source === 'github' ? -1 : 1))[0];
+      setVal(best.source === 'github' ? valGithub : valPc, label(best) + ' ✓', 'best');
+      remoteInfo = best;
+      if (elRemote) { elRemote.textContent = String(best.code); elRemote.classList.add('new'); }
+      setStatus('发现新版本，可以更新。');
+      setDetail('推荐来源：' + label(best) + '（两源中版本最高）。点「下载并安装」后自动下载 APK 并拉起系统安装器。');
+      if (installBtn) { installBtn.classList.remove('hidden'); installBtn.disabled = false; installBtn.textContent = '下载并安装'; }
+    }
 
     async function checkUpdate() {
       remoteInfo = null;
       if (installBtn) installBtn.classList.add('hidden');
       if (checkBtn) { checkBtn.disabled = true; checkBtn.textContent = '检查中…'; }
-      if (elRemote) elRemote.textContent = '…';
-      setStatus('正在连接电脑读取版本…', 'busy');
+      if (elRemote) { elRemote.textContent = '…'; elRemote.classList.remove('new'); }
       setDetail('');
       try {
         const local = window.AndroidTTS.appVersion();
         if (elLocal) elLocal.textContent = String(local);
-        const host = (Sync.base() || '').replace(/\/+$/, '');
-        if (!host) throw new Error('没有电脑地址，请先在「同步」里设置电脑 IP');
-        const resp = await fetchWithTimeout(host + '/app-version', 8000, { cache: 'no-store' });
-        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const info = await resp.json();
-        if (!info.ok) throw new Error('电脑上没有可安装的 APK');
-        if (elRemote) elRemote.textContent = String(info.versionCode || '—');
-        if (!info.versionCode) { setStatus('电脑端未报告版本号，无法判断是否更新。', 'error'); return; }
-        if (info.versionCode <= local) {
-          setStatus('已是最新版本，无需更新。');
-          setDetail('本机与电脑版本一致（' + info.versionCode + '）。');
-          return;
-        }
-        remoteInfo = { host: host, info: info };
-        if (elRemote) elRemote.classList.add('new');
-        setStatus('发现新版本，可以更新。');
-        setDetail('电脑版本 ' + (info.versionName ? info.versionName + '（' : '（') + info.versionCode + '）比本机新。点「下载并安装」后会自动下载 APK 并拉起系统安装器。');
-        if (installBtn) { installBtn.classList.remove('hidden'); installBtn.disabled = false; installBtn.textContent = '下载并安装'; }
+        await checkAll(local);
       } catch (e) {
         setStatus('检查失败：' + ((e && e.message) || e), 'error');
-        setDetail('请确认电脑阅读器已运行、手机与电脑在同一 Wi-Fi，且防火墙放行 8766 端口。');
+        setDetail('请稍后点「重新检查」重试。');
       } finally {
         if (checkBtn) { checkBtn.disabled = false; checkBtn.textContent = '重新检查'; }
       }
@@ -775,18 +856,18 @@
     if (dialog) dialog.onclick = e => { if (e.target === dialog) closeDialog(); };
 
     if (installBtn) installBtn.onclick = () => {
-      if (!remoteInfo) return;
+      if (!remoteInfo || !remoteInfo.url) return;
       installBtn.disabled = true;
       installBtn.textContent = '下载中…';
-      setStatus('正在下载新版 APK，请稍候…', 'busy');
-      setDetail('');
-      window.AndroidTTS.downloadAndInstallApk(remoteInfo.host + '/app.apk');
+      setStatus('正在从' + (remoteInfo.sourceName || remoteInfo.source) + '下载新版 APK…', 'busy');
+      setDetail(remoteInfo.url);
+      window.AndroidTTS.downloadAndInstallApk(remoteInfo.url);
     };
     // 安卓桥接下载完成后的回调
     window.readerApkUpdateResult = (success, message) => {
       if (installBtn) { installBtn.disabled = false; installBtn.textContent = '重试安装'; }
       setStatus(message || (success ? '已开始安装，按屏幕提示完成即可。' : '更新失败。'), success ? '' : 'error');
-      if (!success) setDetail('可点「重试安装」再试一次，或确认电脑仍在运行、同一 Wi-Fi。');
+      if (!success) setDetail('可点「重试安装」再试一次，或点「重新检查」重新选择来源。');
     };
   }
 
@@ -1026,12 +1107,13 @@
     const hasPrevChapter = adapter.chapterIndex > 0;
     const atEnd = adapter.isAtEnd && adapter.isAtEnd();
     const atStart = adapter.isAtStart && adapter.isAtStart();
-    // EPUB 滚动模式：下一页按「一整屏」前进，不再只挪半屏或几十像素。
-    // 本章剩余内容不足半屏时（相当于只有一页），按物理 spine 跨到下一章的正文，
-    // syncChapter 会按真实 href 同步章号，不会把无目录项的正文页整段跳过。
+    // EPUB 滚动模式：上一页/下一页按「物理页（一个 XHTML spine 文件）」推进，
+    // 而不是只在滚动容器里挪一屏——滚动一位就会被 epub.js 的 setLayout 冲回章首，
+    // 看着像「点下一页没反应」，从章首点上一页又直接跨章。
+    // rendition.next/prev 每次翻一个物理页；syncChapter 按 spine 顺序归章：
+    // 同章的后续页沿用本章章号，翻到下一章的目录页才更新，即「同一章内的下一页」。
     if (Settings.get().mode !== 'page' && currentBook && currentBook.type === 'epub' &&
-        adapter.scrollByPages) {
-      if (adapter.scrollByPages(dir)) { updateLocation(); return; }
+        adapter.advanceSection) {
       chapterTurning = true;
       try {
         const moved = await adapter.advanceSection(dir);
@@ -2816,6 +2898,11 @@
       mini.textContent = /失败/.test(text) ? '失败'
         : (/正在加载/.test(text) ? '加载中'
           : (p >= 100 ? '已完成' : (p > 0 ? Math.round(p) + '%' : '')));
+      // 徽标只写状态不写含义，鼠标悬停/长按给出解释（「已完成」= 音频齐了，手机能直接播）
+      mini.title = mini.textContent === '已完成' ? '本书预合成已完成：手机端可直接下载播放 MP3，不用电脑实时合成'
+        : mini.textContent === '失败' ? '预合成失败：点开「预合成」查看原因'
+          : mini.textContent === '加载中' ? '正在读取本书预合成状态…'
+            : mini.textContent ? '预合成进度：' + mini.textContent : '预合成状态';
     }
   }
   async function refreshPrebuiltStatus() {
@@ -3600,6 +3687,8 @@
       },
       onStatus(status) {
         $('#tts-status').textContent = status;
+        // 朗读停止/暂停后撤掉 epub.js 归零保护窗，避免挡住换章、切书时正常的回到章首。
+        if (/停止|暂停/.test(String(status))) window.__ttsFollowUntil = 0;
         if (status === '已暂停') setTtsButtons('pause');
         else if (String(status).indexOf('朗读中') === 0) setTtsButtons('play');
       },
@@ -4084,6 +4173,10 @@
     ['pointerdown', 'wheel', 'touchstart', 'keydown'].forEach(type => {
       document.addEventListener(type, () => { markUserAction(); }, { passive: true, capture: true });
     });
+    // EPUB 正文在 iframe 里，iframe 内的交互不冒泡到主 document。
+    // 暴露给适配器，由它给每个 iframe 文档挂同样监听并转发，否则用户在正文里
+    // 滚动/翻页这种有效操作不会推进 actAt，另一端同步时会当成"非新操作"拒绝跟随。
+    window.readerMarkUserAction = markUserAction;
 
     // 同步模块要知道「本机正在读哪本书」，仅在启动恢复窗口内保护它。
     window.readerCurrentBookId = () => currentBook && currentBook.id;

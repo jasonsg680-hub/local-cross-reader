@@ -11,6 +11,26 @@
     })[ch]);
   }
 
+  // 滚动模式朗读跟句：
+  // 目标句已经在视口里 → 只按「它和上一句的文档位移」相对滚动，让新句落在上一句当前的屏幕位置，
+  //                        用户手动上下滚动调出来的相对位置因此被保留；
+  // 目标句不在视口里 / 首次朗读 / 换章重排 → 才把它带回固定起读位置（aim）。
+  // 返回新的 {docTop, chapter} 供下一次调用；docTop 是句子在滚动内容坐标系里的绝对位置，与 scrollTop 无关。
+  function followSentenceScroll(ctx) {
+    const s = ctx.s || { top: 0, max: 0, client: 0 };
+    const absTop = s.top + ctx.rel;
+    const height = ctx.elHeight || 0;
+    const inView = ctx.rel >= -2 && ctx.rel + height <= s.client + 2;
+    const continuous = !ctx.instant && ctx.chapter === ctx.prevChapter &&
+      Number.isFinite(ctx.prevTop) && s.client > 0;
+    const wantRaw = (continuous && inView)
+      ? s.top + (absTop - ctx.prevTop)
+      : s.top + ctx.rel - ctx.aim;
+    const want = Math.max(0, Math.min(s.max, wantRaw));
+    if (Math.abs(s.top - want) > 1) ctx.setTop(want);
+    return { docTop: absTop, chapter: ctx.chapter };
+  }
+
   // 1x1 透明 GIF：MOBI 图片解析失败时用它占位，避免留下破图图标或空白塌陷。
   const TRANSPARENT_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
@@ -992,6 +1012,7 @@
       const paragraphs = chapter.text.split(/\r?\n+/).map(p => p.trim()).filter(Boolean);
       let html = '<h2>' + escapeHtml(chapter.title) + '</h2>';
       this.units = [];
+      this._followDocTop = null; // 换了正文，旧句的文档坐标失效；下一句回固定起读位置
       paragraphs.forEach(paragraph => {
         html += '<p>';
         const start = this.units.length;
@@ -1088,6 +1109,7 @@
 
     setMode(mode) {
       this.mode = mode;
+      this._followDocTop = null; // 翻页/滚动切换后布局坐标完全不同
       this.applyLayout();
     }
 
@@ -1239,7 +1261,26 @@
         this._crossBase = this.page;
       } else {
         // 打开书籍恢复位置时用 instant，避免 smooth 动画与滚动位置恢复互相覆盖
-        el.scrollIntoView({ block: 'center', behavior: instant ? 'auto' : 'smooth' });
+        const vp = this.viewport;
+        if (vp && vp.clientHeight > 0) {
+          const vr = vp.getBoundingClientRect(), er = el.getBoundingClientRect();
+          const top = Math.max(0, Math.min(Math.max(0, vp.scrollHeight - vp.clientHeight), vp.scrollTop || 0));
+          const aim = Math.max(24, Math.min(vp.clientHeight * 0.5, vp.clientHeight - 60));
+          const next = followSentenceScroll({
+            s: { top, max: Math.max(0, vp.scrollHeight - vp.clientHeight), client: vp.clientHeight },
+            rel: er.top - vr.top, elHeight: er.height, aim,
+            prevTop: this._followDocTop, prevChapter: this._followChapter,
+            chapter: this.chapterIndex, instant,
+            setTop: t => {
+              try { vp.scrollTo({ top: t, behavior: instant ? 'auto' : 'smooth' }); }
+              catch (e) { vp.scrollTop = t; }
+            }
+          });
+          this._followDocTop = next.docTop;
+          this._followChapter = next.chapter;
+        } else {
+          el.scrollIntoView({ block: 'center', behavior: instant ? 'auto' : 'smooth' });
+        }
       }
     }
 
@@ -1507,8 +1548,39 @@
       const frames = this.container ? this.container.querySelectorAll('iframe') : [];
       frames.forEach(frame => {
         try { frame.removeAttribute('sandbox'); } catch (e) { /* ignore */ }
+        // epub.js 的 scrolled 模式每次 setLayout 都会 window.scrollTo(0,0) 把 iframe 文档
+        // 冲回顶部。朗读跟句时这会把刚滚到目标句的位置弹回章首（用户说的"跳变再跳回"）。
+        // 这里给 iframe 的 window.scrollTo 加一层保护：朗读跟句保护窗内，epub.js 那次
+        // 归零（目标 0,0 且当前已滚离顶部）直接忽略；其余情况照常执行。
+        try {
+          const win = frame.contentWindow;
+          if (win && !win.__readerScrollToGuarded) {
+            win.__readerScrollToGuarded = true;
+            const orig = win.scrollTo.bind(win);
+            win.scrollTo = function (a, b) {
+              const top = (a && typeof a === 'object') ? a.top : b;
+              const left = (a && typeof a === 'object') ? a.left : a;
+              const de = win.document && (win.document.scrollingElement || win.document.documentElement);
+              if (Date.now() < (window.__ttsFollowUntil || 0) && top === 0 && (!left || left === 0) && de && de.scrollTop > 2) {
+                return; // 朗读跟句保护窗内，忽略 epub.js 的归零
+              }
+              return orig(a, b);
+            };
+          }
+        } catch (e) { /* ignore */ }
         try {
           const doc = frame.contentDocument;
+          // iframe 内的用户交互（滚动/触摸/点按）不冒泡到主 document，
+          // 而 actAt 只在 markUserAction 被调用时才推进。不转发的话，
+          // 用户在 EPUB 正文里翻页这种有效操作不会推进 actAt，
+          // 另一端后台同步就当成"非新操作"拒绝跟随——即"有效操作同步不到对端"。
+          if (doc && !doc.__readerActBound) {
+            doc.__readerActBound = true;
+            ['pointerdown', 'wheel', 'touchstart', 'keydown'].forEach(type => {
+              try { doc.addEventListener(type, () => { try { window.readerMarkUserAction && window.readerMarkUserAction(); } catch (e) {} }, { passive: true, capture: true }); }
+              catch (e) { /* ignore */ }
+            });
+          }
           if (doc && doc.head && !doc.getElementById('reader-no-scrollbar')) {
             const style = doc.createElement('style');
             style.id = 'reader-no-scrollbar';
@@ -1531,7 +1603,12 @@
                 ? 'body{overflow-x:hidden!important;}' +
                   'body *{max-width:100%!important;box-sizing:border-box!important;}' +
                   'body,body *{overflow-wrap:break-word!important;word-wrap:break-word!important;}' +
-                  'img,svg,table,pre,video,canvas{max-width:100%!important;height:auto!important;}'
+                  'img,svg,table,pre,video,canvas{max-width:100%!important;height:auto!important;}' +
+                  // 章末留白：让最后几句也能按相对位置滚动，而不是被夹在视口底部。
+                  // 必须用固定 px，不能用 vh：epub.js 每次 setLayout 会改 iframe 高度，
+                  // vh 会跟着变 → body 高度变化 → RESIZE 事件 → 再次 setLayout → 反馈循环，
+                  // 表现为朗读时每句都被 epub.js 的 window.scrollTo(0) 弹回章首。
+                  'body::after{content:"";display:block;height:1600px;pointer-events:none;}'
                 : '') +
               'body>svg{display:block;width:100%!important;height:auto!important;min-height:60vh;}';
             doc.head.appendChild(style);
@@ -1926,6 +2003,7 @@
     setMode(mode) {
       if (mode === this.mode) return Promise.resolve();
       this.mode = mode;
+      this._followDocTop = null; // 翻页/滚动切换后 iframe 布局坐标完全不同
       // 尚未挂载时只记录模式，mount() 会按最新 mode 构建 rendition
       if (!this.container) return Promise.resolve();
       return this.rebuildRendition();
@@ -2312,6 +2390,8 @@
 
     async goToChapter(index) {
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
+      this._followDocTop = null; // 换章后旧文档坐标失效
+      window.__ttsFollowUntil = 0; // 换章要允许 epub.js 正常归零到新章开头
       const href = this.chapters[this.chapterIndex].href;
       await this.safeDisplayHref(href);
       // 用户要求（所有格式）：点目录/切章从本章开头读，不按章记住位置。
@@ -2771,27 +2851,40 @@
       } else {
         // 朗读定位要一步到位，绝不能用 el.scrollIntoView：
         // 句子在 iframe 内，iframe 自身文档、外层 .epub-container、甚至整页都可能是
-        // 可滚动祖先，scrollIntoView 会连带滚多层，且 block:'center' 把上方句子推到
-        // 屏幕中间（先往下走），随后的布局修正又拉回来（再往上回来），看着像来回跳。
-        // 这里只滚真正承载滚动的那一个容器，并把句子对齐到视口上方约 1/4 的起读位置。
+        // 可滚动祖先，scrollIntoView 会连带滚多层，看着像来回跳。
+        // 这里只滚真正承载滚动的那一个容器。句子已在视口内时按相邻两句的位移相对滚，
+        // 保留用户手动调出来的屏幕位置；不在视口内才带回上方约 1/4 的起读位置。
         const s = this._scrollState();
         if (s && s.el && s.max > 2) {
           const frame = this.container && this.container.querySelector('iframe');
           const fd = frame ? frame.contentDocument : null;
           const de = fd && (fd.scrollingElement || fd.documentElement);
           const elRect = el.getBoundingClientRect();
-          let rel; // 句子当前在滚动容器视口里的纵向位置
+          let rel, scale = 1; // 句子当前在滚动容器视口里的纵向位置
           if (de && s.el === de) {
             rel = elRect.top; // iframe 文档自己滚：rect 已是它的视口坐标
           } else {
             const hostRect = s.el.getBoundingClientRect();
             const frameRect = frame ? frame.getBoundingClientRect() : hostRect;
-            const scale = (de && frameRect.height) ? frameRect.height / (de.clientHeight || 1) : 1;
+            scale = (de && frameRect.height) ? frameRect.height / (de.clientHeight || 1) : 1;
             rel = frameRect.top + elRect.top * scale - hostRect.top;
           }
           const aim = Math.max(24, Math.min(s.client * 0.28, s.client - 60));
-          const want = Math.max(0, Math.min(s.max, s.top + rel - aim));
-          if (Math.abs(s.top - want) > 2) this._setScrollTop(s.el, want);
+          // iframe 换了（跨 spine 页 / 简繁重建）时旧文档坐标失效，必须回固定位置重来
+          if (this._followDoc !== doc) { this._followDocTop = null; this._followDoc = doc; }
+          const next = followSentenceScroll({
+            s, rel, elHeight: elRect.height * scale, aim,
+            prevTop: this._followDocTop, prevChapter: this._followChapter,
+            chapter: this.chapterIndex, instant,
+            setTop: t => {
+              // 跟句滚动前开启保护窗：epub.js 随后 setLayout 的 scrollTo(0) 会被
+              // unlockIframes 里的包装忽略，不让刚滚到的位置弹回章首。
+              window.__ttsFollowUntil = Date.now() + 2500;
+              this._setScrollTop(s.el, t);
+            }
+          });
+          this._followDocTop = next.docTop;
+          this._followChapter = next.chapter;
         } else {
           el.scrollIntoView({ block: 'start', behavior: 'auto' });
         }

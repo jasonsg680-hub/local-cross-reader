@@ -193,9 +193,19 @@ def _launch_gpt_locked(port):
 
 
 def log(msg, level="INFO"):
-    """写文件日志：pythonw 无控制台，启动失败也要能看到原因。"""
+    """写文件日志：pythonw 无控制台，启动失败也要能看到原因。超过 8 MB 自动截断保留尾部。"""
     line = "[%s][%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), level, msg)
     try:
+        # 日志无限追加会堆到几十 MB，每次写前检查一次大小，超了保留最后 4 MB
+        try:
+            if os.path.getsize(LOG_FILE) > 8 * 1024 * 1024:
+                with open(LOG_FILE, "rb") as f:
+                    f.seek(-4 * 1024 * 1024, os.SEEK_END)
+                    tail = f.read()
+                with open(LOG_FILE, "wb") as f:
+                    f.write(tail)
+        except (OSError, ValueError):
+            pass
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
@@ -288,6 +298,52 @@ class TtsApp:
         self.load_seconds = 0
         self.num_speakers = len(VOICE_NAMES)
         self.sample_rate = 24000
+        # 实时朗读散装 wav 缓存上限：超过就按最旧优先删，防止几天堆到几个 GB。
+        # prebuilt/ 子目录是用户的预合成成果，绝对不碰。
+        self._cache_max_bytes = 1.5 * 1024 * 1024 * 1024
+        self._cache_last_prune = 0.0
+
+    def prune_audio_cache(self, force=False):
+        """散装 wav 超过上限时删最旧的，保留最近使用的。低频调用（每 5 分钟一次）。"""
+        now = time.time()
+        if not force and now - self._cache_last_prune < 300:
+            return
+        self._cache_last_prune = now
+        try:
+            # 只扫根目录散装 wav；prebuilt 是有用成果，跳过
+            items = []
+            total = 0
+            for name in os.listdir(self.cache_dir):
+                p = os.path.join(self.cache_dir, name)
+                if not os.path.isfile(p) or not name.lower().endswith(".wav"):
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                total += st.st_size
+                items.append((st.st_mtime, st.st_size, p))
+            if total <= self._cache_max_bytes:
+                return
+            # 最旧优先删，降到上限的 70% 就停（留余量避免每次合成都触发）
+            target = self._cache_max_bytes * 0.7
+            items.sort()
+            removed = 0
+            freed = 0
+            for mtime, size, p in items:
+                if total - freed <= target:
+                    break
+                try:
+                    os.remove(p)
+                    freed += size
+                    removed += 1
+                except OSError:
+                    pass
+            if removed:
+                log("实时音频缓存超限，清理 %d 个旧文件释放 %.1f MB" %
+                    (removed, freed / (1024 * 1024)))
+        except Exception as e:
+            log("清理音频缓存失败: %s" % e, "WARN")
 
     def ensure_kokoro(self):
         """第一次用到 Kokoro 音色时才加载模型（本地 CPU 推理，不占显存）。"""
@@ -1962,6 +2018,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload.get("voice", ""),
                 payload.get("rate", 100)
             )
+            # 合成完顺手检查缓存上限（内部 5 分钟节流，不会每次都扫盘）
+            self.app.prune_audio_cache()
             host = self.headers.get("Host", "%s:8766" % self.bind_host)
             # 非 wav（如 GPT-SoVITS 返回 mp3）只用 data URL，按真实 MIME 播放
             audio_url = "http://%s/audio/%s" % (host, wav_name) if mime == "audio/wav" else ""
