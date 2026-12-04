@@ -901,12 +901,17 @@ window.TTS = (function () {
     paused = false;
     const gen = ++playGeneration;
     callbacks.onStatus('朗读中');
-    // 先等预合成清单加载完再决定首句来源，避免清单还没到就走了实时合成。
-    // 清单请求失败也不阻塞（refreshPrebuilt 内部已兜底返回 null）。
-    Promise.resolve(refreshPrebuilt()).then(() => {
-      if (gen !== playGeneration || !playing || paused) return;
-      speakCurrent();
-    });
+    // 首句立即发声，不等清单：手机首次朗读时清单要走本机 IndexedDB + 电脑网络
+    // 探测（实测 1.6 秒），干等会让人以为卡住。清单在 prepareTts 时已提前后台
+    // 加载；这里若已就绪 prebuiltManifest 就有值，speakCurrent 直接命中本地 MP3。
+    // 若这一刻还没就绪，也照常发声（系统语音/实时），不让首句被 I/O 拖住。
+    speakCurrent();
+    // 清单若仍在加载，后台补完即可（refreshPrebuilt 内部会写入 prebuiltManifest）；
+    // 不重新发起首句，避免系统语音通道已经开口后又叠加一次预合成导致读两遍。
+    // 命中预合成的后续句会自动改用本地 MP3。
+    if (!prebuiltManifest && typeof refreshPrebuilt === 'function') {
+      Promise.resolve(refreshPrebuilt()).catch(() => {});
+    }
   }
 
   function pauseEngine() {

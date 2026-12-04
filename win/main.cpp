@@ -433,7 +433,7 @@ void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
                            JsonGetString(message, L"text"),
                            JsonGetString(message, L"border"));
     } else if (type == "window-fit") {
-        // 窗口贴合：上边贴屏幕顶、下边贴任务栏上沿，宽度为所在显示器工作区宽度的 66%。
+        // 窗口贴合：上边贴屏幕顶、下边贴任务栏上沿，宽度为所在显示器工作区宽度的 45%。
         // 水平位置保留点击时窗口的当前左坐标（不强行贴到屏幕左侧），只在超出可用区时向内收。
         // 关键：用窗口所在显示器的 rcWork（不是主屏 SPI_GETWORKAREA），多屏/虚拟显示器才不会贴错屏。
         if (g_hwnd) {
@@ -450,7 +450,7 @@ void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
             int workW = work.right - work.left;
             int workH = work.bottom - work.top;
             if (workW > 0 && workH > 0) {
-                int width = static_cast<int>(workW * 0.66);
+                int width = static_cast<int>(workW * 0.45);
                 if (width < 480) width = 480;
 
                 // 取当前窗口的可见左边缘，并换算回 SetWindowPos 用的窗口矩形坐标。

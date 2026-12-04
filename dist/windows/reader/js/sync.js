@@ -281,7 +281,14 @@ window.Sync = (function () {
       if (opts.quiet && !protectCurrent && window.readerCurrentBookId) {
         const curId = window.readerCurrentBookId();
         const remote = curId && state.progress && state.progress[curId];
-        if (remote) {
+        // 只有远端的「最后真实操作时间」比本机更新，才算真正的推进、值得跟随。
+        // 否则对端一次程序性回写（跟随/朗读/resize 只改位置、actAt 仍是旧的）
+        // 也会被当成新推进，把本机刚操作过的位置拉回到对端旧位置。
+        // 注意必须在 importAll（下方）之前取本地进度——合并后本地就等于远端，
+        // 那时再比永远相等，就失去了「谁最后操作」的判据。
+        const local = curId && window.Bookmarks ? window.Bookmarks.getProgress(curId) : null;
+        const localAt = stamp(local);
+        if (remote && stamp(remote) > localAt) {
           remoteAdvances.push({ bookId: curId, location: remote, at: stamp(remote) });
         }
       }

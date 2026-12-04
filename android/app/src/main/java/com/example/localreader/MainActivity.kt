@@ -850,9 +850,25 @@ class MainActivity : Activity() {
                             val dir = File(cacheDir, "update")
                             if (!dir.exists()) dir.mkdirs()
                             val apk = File(dir, "Reader-new.apk")
+                            // 下载进度回调给前端进度条。contentLength 为 -1（chunked）时只报已下载字节数。
+                            val total = try { conn.contentLength.toLong() } catch (e: Exception) { -1L }
+                            notifyJs("window.readerApkDownloadProgress && window.readerApkDownloadProgress(0, 0, $total)")
+                            var downloaded = 0L
+                            var lastPct = -1
                             conn.inputStream.use { input ->
                                 FileOutputStream(apk).use { out ->
-                                    input.copyTo(out, 64 * 1024)
+                                    val buf = ByteArray(64 * 1024)
+                                    var n = input.read(buf)
+                                    while (n >= 0) {
+                                        out.write(buf, 0, n)
+                                        downloaded += n
+                                        val pct = if (total > 0) (downloaded * 100 / total).toInt() else -1
+                                        if (pct != lastPct) {
+                                            lastPct = pct
+                                            notifyJs("window.readerApkDownloadProgress && window.readerApkDownloadProgress($pct, $downloaded, $total)")
+                                        }
+                                        n = input.read(buf)
+                                    }
                                 }
                             }
                             if (!apk.exists() || apk.length() < 100000) {

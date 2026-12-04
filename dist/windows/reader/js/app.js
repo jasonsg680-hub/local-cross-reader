@@ -31,6 +31,7 @@
   let syncTimer = null;
   let syncing = false;
   let autoSyncTimer = null;
+  let firstSyncOkAt = 0;       // 第一次同步成功的时间：驱动同步频率分档
   let autoSyncPaused = false;  // 仅用户翻页时暂缓拉取；朗读进度写入不暂停同步
   // 自动跟随远端进度：只有本机「停手」一段时间才跟随，正在翻页/朗读时不打断。
   // 两端都按这条规则走，谁最后真实动过就以谁为准，静置的一端自动跟过去。
@@ -645,6 +646,9 @@
   // 停播后清掉正文里的朗读痕迹。默认只清蓝色当前句（保留已读黄）；
   // 手机端点「阅读」退出朗读模式时传 full=true，连已读黄和预合成绿线一起清掉。
   function clearReadingHighlights(full) {
+    // 手机退出朗读模式（full）：打开抑制开关，让 adapters 的 MutationObserver/轮询
+    // 不再把已读黄标、预合成绿线重套回来——否则清掉后隔一会又冒出来。
+    if (full && document.body) document.body.dataset.ttsExited = '1';
     try {
       const roots = [document];
       if (adapter && adapter.contentDocument) {
@@ -740,7 +744,24 @@
     const elStatus = $('#update-status'), elDetail = $('#update-detail');
     const checkBtn = $('#update-check'), installBtn = $('#update-install');
     const valGithub = $('#update-src-github-val'), valPc = $('#update-src-pc-val');
+    const progressWrap = $('#update-progress'), progressFill = $('#update-progress-fill'), progressText = $('#update-progress-text');
     let remoteInfo = null;
+    let downloading = false;   // 下载中锁定来源，后续检测结果不再改按钮目标
+    let currentBestKey = null; // 当前被打 ✓ 的来源
+
+    // 原生下载进度回调：(pct, loadedBytes, totalBytes)，pct<0 表示服务器没给总长度（chunked）。
+    window.readerApkDownloadProgress = (pct, loaded, total) => {
+      if (!progressWrap) return;
+      progressWrap.classList.remove('hidden');
+      const p = Math.max(0, Math.min(100, Number(pct) || 0));
+      if (progressFill) progressFill.style.width = p + '%';
+      if (progressText) {
+        const mb = n => (Number(n) > 0 ? (Number(n) / 1048576).toFixed(1) + ' MB' : '');
+        progressText.textContent = total > 0
+          ? p + '% · ' + mb(loaded) + ' / ' + mb(total)
+          : (mb(loaded) ? mb(loaded) + ' 已下载' : '正在下载…');
+      }
+    };
 
     function setStatus(text, kind) {
       if (!elStatus) return;
@@ -793,22 +814,48 @@
         source: 'pc', sourceName: '电脑', size: info.size || 0 };
     }
 
-    // 两源并行检测，各自失败互不影响；取版本号最高者推荐下载。
-    async function checkAll(local) {
-      setStatus('正在同时检查 GitHub 与电脑…', 'busy');
+    // 两源竞速：谁先返回「有更新」就立刻放行下载按钮，不让慢的那个源（尤其电脑 8 秒超时）拖住。
+    // 后返回的源只做补充：版本更高就升级推荐（下载未开始时），失败只更新它自己那行。
+    function checkAll(local) {
+      setStatus('正在检测 GitHub 与电脑…', 'busy');
       setVal(valGithub, '检测中…'); setVal(valPc, '检测中…');
-      const [gh, pc] = await Promise.allSettled([detectGithub(), detectPc()]);
-      let ghR = null, pcR = null;
-      if (gh.status === 'fulfilled') { ghR = gh.value; setVal(valGithub, label(ghR)); }
-      else setVal(valGithub, '不可用（' + ((gh.reason && gh.reason.message) || gh.reason) + '）', 'fail');
-      if (pc.status === 'fulfilled') { pcR = pc.value; setVal(valPc, label(pcR)); }
-      else setVal(valPc, '不可用（' + ((pc.reason && pc.reason.message) || pc.reason) + '）', 'fail');
+      const seen = { github: null, pc: null };
+      let done = 0;
 
-      // 候选：版本号高于本机、且有下载地址
-      const candidates = [ghR, pcR].filter(r => r && r.url && r.code > local);
-      if (!candidates.length) {
-        const best = [ghR, pcR].filter(Boolean).sort((a, b) => b.code - a.code)[0];
-        if (best) {
+      function showInstall(remote, key) {
+        if (downloading) return; // 已在下载，锁定来源不被改
+        if (remoteInfo && remoteInfo.code >= remote.code) return; // 已有更高/相等版本，不回退
+        // 清掉旧来源的 ✓ 标记
+        if (currentBestKey && currentBestKey !== key) {
+          const old = seen[currentBestKey];
+          if (old) setVal(currentBestKey === 'github' ? valGithub : valPc, label(old));
+        }
+        currentBestKey = key;
+        remoteInfo = remote;
+        setVal(key === 'github' ? valGithub : valPc, label(remote) + ' ✓', 'best');
+        if (elRemote) { elRemote.textContent = String(remote.code); elRemote.classList.add('new'); }
+        setStatus('发现新版本 ' + (remote.name ? 'v' + remote.name + '（' + remote.code + '）' : remote.code) + '，可以更新。');
+        setDetail('来源：' + label(remote) + '。点「下载并安装」后自动下载 APK 并拉起系统安装器。');
+        if (installBtn) { installBtn.classList.remove('hidden'); installBtn.disabled = false; installBtn.textContent = '下载并安装'; }
+      }
+
+      function oneDone(key, success, remote, err) {
+        const el = key === 'github' ? valGithub : valPc;
+        if (success) {
+          seen[key] = remote;
+          // 已达标的候选立刻放行；未达标的正常显示版本，等另一源补充判定。
+          setVal(el, label(remote), remote.code > local ? '' : '');
+          if (remote.url && remote.code > local) showInstall(remote, key);
+        } else {
+          setVal(el, '不可用（' + ((err && err.message) || err) + '）', 'fail');
+        }
+        done++;
+        if (done < 2) return;
+        // 两源都已返回：若一直没有可更新候选，给出最终结论。
+        if (remoteInfo) return;
+        const all = [seen.github, seen.pc].filter(Boolean);
+        if (all.length) {
+          const best = all.sort((a, b) => b.code - a.code)[0];
           setVal(best.source === 'github' ? valGithub : valPc, label(best), 'best');
           if (elRemote) { elRemote.textContent = String(best.code); elRemote.classList.remove('new'); }
           setStatus('已是最新版本，无需更新。');
@@ -818,20 +865,15 @@
           setStatus('暂时无法获取版本信息。', 'error');
           setDetail('GitHub 与电脑都连不上：GitHub 需能访问外网，电脑需开机并连同一 Wi-Fi。可稍后点「重新检查」。');
         }
-        return;
       }
-      // 取版本号最高者；相同则优先 GitHub（公网更稳）。
-      const best = candidates.sort((a, b) => (b.code - a.code) || (a.source === 'github' ? -1 : 1))[0];
-      setVal(best.source === 'github' ? valGithub : valPc, label(best) + ' ✓', 'best');
-      remoteInfo = best;
-      if (elRemote) { elRemote.textContent = String(best.code); elRemote.classList.add('new'); }
-      setStatus('发现新版本，可以更新。');
-      setDetail('推荐来源：' + label(best) + '（两源中版本最高）。点「下载并安装」后自动下载 APK 并拉起系统安装器。');
-      if (installBtn) { installBtn.classList.remove('hidden'); installBtn.disabled = false; installBtn.textContent = '下载并安装'; }
+
+      detectGithub().then(r => oneDone('github', true, r), e => oneDone('github', false, null, e));
+      detectPc().then(r => oneDone('pc', true, r), e => oneDone('pc', false, null, e));
     }
 
     async function checkUpdate() {
-      remoteInfo = null;
+      remoteInfo = null; currentBestKey = null; downloading = false;
+      resetProgress();
       if (installBtn) installBtn.classList.add('hidden');
       if (checkBtn) { checkBtn.disabled = true; checkBtn.textContent = '检查中…'; }
       if (elRemote) { elRemote.textContent = '…'; elRemote.classList.remove('new'); }
@@ -855,16 +897,27 @@
     if (dismissBtn) dismissBtn.onclick = closeDialog;
     if (dialog) dialog.onclick = e => { if (e.target === dialog) closeDialog(); };
 
+    function resetProgress() {
+      if (progressWrap) progressWrap.classList.add('hidden');
+      if (progressFill) progressFill.style.width = '0%';
+      if (progressText) progressText.textContent = '准备下载…';
+    }
     if (installBtn) installBtn.onclick = () => {
       if (!remoteInfo || !remoteInfo.url) return;
+      downloading = true;
       installBtn.disabled = true;
       installBtn.textContent = '下载中…';
       setStatus('正在从' + (remoteInfo.sourceName || remoteInfo.source) + '下载新版 APK…', 'busy');
-      setDetail(remoteInfo.url);
+      setDetail('');
+      if (progressWrap) progressWrap.classList.remove('hidden');
+      if (progressFill) progressFill.style.width = '0%';
+      if (progressText) progressText.textContent = '正在连接…';
       window.AndroidTTS.downloadAndInstallApk(remoteInfo.url);
     };
     // 安卓桥接下载完成后的回调
     window.readerApkUpdateResult = (success, message) => {
+      downloading = false;
+      resetProgress();
       if (installBtn) { installBtn.disabled = false; installBtn.textContent = '重试安装'; }
       setStatus(message || (success ? '已开始安装，按屏幕提示完成即可。' : '更新失败。'), success ? '' : 'error');
       if (!success) setDetail('可点「重试安装」再试一次，或点「重新检查」重新选择来源。');
@@ -1072,6 +1125,10 @@
     });
     // 翻页/切章后提前缓存当前句与后两句，点朗读或句间衔接无需等接口
     if (TTS.prewarm) TTS.prewarm();
+    // 预合成清单提前后台加载：手机首次点朗读时清单若还没到，play() 里会
+    // 干等 1.6 秒（本机 IndexedDB + 电脑网络探测）才发第一句，感觉像卡住。
+    // 这里在准备朗读队列时就先加载，等用户点播放清单多半已就绪，首句立即出声。
+    if (TTS.refreshPrebuilt) { try { TTS.refreshPrebuilt(); } catch (e) {} }
     const _pb = $('#tts-progress-bar'); if (_pb) _pb.style.width = '0%';
     refreshStepButtons();
   }
@@ -1592,6 +1649,7 @@
       // 本机静置时跟随最后真实动过的一端；正在读则不跳。
       if (advances.length) followRemoteProgress(advances);
       if (ok) {
+        if (!firstSyncOkAt) firstSyncOkAt = Date.now();
         applyRemoteReadMarks();
         if (document.body.dataset.panel === 'bookmarks') renderBookmarks();
         if (document.body.dataset.panel === 'history') renderHistory();
@@ -1614,11 +1672,20 @@
     finally { syncing = false; }
   }
 
+  // 同步频率分档（setTimeout 递归，每次跑完按当前档位排下一次）：
+  //   刚进软件的前 1 分钟 → 固定 1 秒 1 次，尽快发现电脑、缩短首次同步等待；
+  //   1 分钟后 → 回到 5 秒低频，避免长期高频轮询耗电/耗资源。
+  function autoSyncInterval() {
+    if (Date.now() - appBootAt < 60 * 1000) return 1000;
+    return 5000;
+  }
   function startAutoSyncLoop() {
-    if (autoSyncTimer) clearInterval(autoSyncTimer);
-    // 5 秒一次：朗读时电脑每句都会即时上传，手机这里尽快把已读标记/历史拉过来。
-    // 翻页后已有 1.2 秒的即时上传，且翻页后 2 秒内不会拉取，不会打断眼前阅读。
-    autoSyncTimer = setInterval(backgroundSync, 5000);
+    if (autoSyncTimer) clearTimeout(autoSyncTimer);
+    const tick = async () => {
+      await backgroundSync();
+      autoSyncTimer = setTimeout(tick, autoSyncInterval());
+    };
+    autoSyncTimer = setTimeout(tick, autoSyncInterval());
   }
 
   function renderHistory() {
@@ -3689,6 +3756,8 @@
         $('#tts-status').textContent = status;
         // 朗读停止/暂停后撤掉 epub.js 归零保护窗，避免挡住换章、切书时正常的回到章首。
         if (/停止|暂停/.test(String(status))) window.__ttsFollowUntil = 0;
+        // 重新开始朗读：解除「退出朗读模式」时设的标记抑制，已读/预合成标记恢复正常显示。
+        if (String(status).indexOf('朗读中') === 0 && document.body) document.body.dataset.ttsExited = '';
         if (status === '已暂停') setTtsButtons('pause');
         else if (String(status).indexOf('朗读中') === 0) setTtsButtons('play');
       },
@@ -4022,13 +4091,20 @@
         turnPage(dy > 0 ? 1 : -1);
         return;
       }
-      const atNext = adapter.isAtEnd && adapter.isAtEnd();
+      // 章末留白只有朗读能进：TXT/MOBI 滚轮向下到「正文末尾」(max-留白) 就拦下这一下，
+      // 让原生滚动自然停在正文末尾，不事后硬拉回（会弹跳、落点随内容变）。
+      const vp = $('#viewport');
+      let atNext = adapter.isAtEnd && adapter.isAtEnd();
+      if (vp) {
+        const max = Math.max(0, (vp.scrollHeight || 0) - (vp.clientHeight || 0));
+        const contentEnd = Math.max(0, max - vp.clientHeight * 0.75);
+        atNext = contentEnd <= 2 || (vp.scrollTop || 0) >= contentEnd - 2;
+      }
       const atPrev = adapter.isAtStart && adapter.isAtStart();
       if ((dy > 0 && atNext) || (dy < 0 && atPrev)) {
         event.preventDefault();
         // 用户要求（所有格式）：滚动模式滚到本章顶/底就停住，绝不自动切到下一章/上一章。
-        // 换章只能用「上一章/下一章」按钮或目录点击。之前只有 EPUB 停住，MOBI/TXT
-        // 会 wheelTurn→turnPage→goToChapter 自动跳章，现在统一在这里拦掉。
+        // 换章只能用「上一章/下一章」按钮或目录点击。
         return;
       }
     }, { passive: false });

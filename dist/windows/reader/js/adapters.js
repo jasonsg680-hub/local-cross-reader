@@ -856,6 +856,7 @@
   // 已读黄标/预合成绿线只在 AI 朗读面板显示：其他面板正文保持干净，
   // 并且直接跳过整章句子的归一化+包含匹配。手机首屏曾因反复做这些计算而卡顿。
   function marksVisible() {
+    if (document.body && document.body.dataset.ttsExited === '1') return false;
     return !document.body || document.body.dataset.panel === 'ai';
   }
   function applyPrebuiltDone(root, texts) {
@@ -1627,11 +1628,13 @@
                 // 只在贴住章末(dy>0)/章首(dy<0)时才拦下这一下滚轮去切章，
                 // 切章走带节流的 wheelTurn，惯性尾段不会连跳多章。
                 const s = this._scrollState();
-                const atNextEdge = s.max <= 2 || s.top >= s.max - 2;
+                // 章末留白只有朗读能进：滚轮向下到「正文末尾」(max-留白) 就拦下这一下，
+                // 让原生滚动自然停在正文末尾。不再事后把 scrollTop 硬拉回——那会弹跳，
+                // 落点还随章节变化，表现为「被强制拉回某处」。朗读的程序性滚动不走 wheel。
+                const contentEnd = Math.max(0, s.max - 1600);
+                const atNextEdge = contentEnd <= 2 || s.top >= contentEnd - 2;
                 const atPrevEdge = s.max <= 2 || s.top <= 2;
                 if ((dy > 0 && atNextEdge) || (dy < 0 && atPrevEdge)) {
-                  // 用户要求：滚到当前章的顶/底就停住，不因为继续滚动而自动跳到下一章/下一页。
-                  // 换章交给目录或翻页按钮（翻页按钮仍走 turnPage→advanceSection），滚轮只管本章滚动。
                   e.preventDefault();
                 }
                 // 章内：不拦截，让 .epub-container 原生滚动；页码由它自己的 scroll 监听刷新。
