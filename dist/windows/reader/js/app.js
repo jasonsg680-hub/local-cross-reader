@@ -1298,7 +1298,10 @@
         location.ratio = adapter._lastGood.ratio;
         if (adapter._lastGood.anchor) location.anchor = adapter._lastGood.anchor;
       }
-      Bookmarks.setProgress(currentBook.id, location);
+      // 只有「用户真实翻页/滚动」产生的位置才推进 actAt；跟随远端、朗读推进、
+      // resize 重排引起的保存保留原 actAt，避免静置端被当成最后操作者。
+      const realAction = !fromTts && (Date.now() - lastLocalActionAt < 1200);
+      Bookmarks.setProgress(currentBook.id, location, realAction ? Date.now() : null);
       schedulePushState();
     }, 500);
   }
@@ -1444,6 +1447,25 @@
     try { adapter.refreshReadMarks(); } catch (e) { /* 单页渲染失败不影响同步 */ }
   }
 
+  // 跨端「是否读在同一处」的唯一判据。滚动模式下手机和电脑宽度不同，
+  // scrollTop 像素、ratio、全书页码都会随宽度变化，绝不拿来比较；
+  // 只有章节 + 句子锚点（句子序号/文本）是跨端一致的。
+  function sameReadingSpot(here, remote) {
+    if (!here || !remote) return false;
+    if ((here.chapter || 0) !== (remote.chapter || 0)) return false;
+    const a = here.anchor, b = remote.anchor;
+    if (a && b) {
+      if (a.text && b.text && a.text === b.text) return true;
+      if (typeof a.index === 'number' && typeof b.index === 'number' &&
+          Math.abs(a.index - b.index) <= 2) return true;
+      return false;
+    }
+    // 没有句子锚点（PDF 按页、旧进度）：退回页码/像素，仅作兼容兜底。
+    if (typeof remote.scrollTop === 'number' && typeof here.scrollTop === 'number')
+      return Math.abs((here.scrollTop || 0) - (remote.scrollTop || 0)) < 40;
+    return (here.page || 0) === (remote.page || 0);
+  }
+
   // 自动跟随远端进度：谁最后真实动过就以谁为准，静置的一端自己跟过去。
   // 本机刚翻过页或还在朗读时不跳，免得读到一半被拉走；不额外偏袒手机或电脑。
   async function followRemoteProgress(list) {
@@ -1451,20 +1473,23 @@
     const adv = list.slice().sort((a, b) => b.at - a.at)
       .find(x => x.bookId === currentBook.id);
     if (!adv) return;
-    // 眼前正文已在远端位置就不用跳（避免每次同步都重排一次）。
+    // 眼前正文已在远端那一句就不用跳（避免每次同步都重排一次、也避免来回跳）。
     const here = adapter.getLocationSync ? adapter.getLocationSync() : null;
-    if (here && here.chapter === adv.location.chapter &&
-        Math.abs((here.scrollTop || 0) - (adv.location.scrollTop || 0)) < 40 &&
-        here.page === adv.location.page) return;
+    if (here && sameReadingSpot(here, adv.location)) return;
     if (TTS.state && TTS.state().playing) return;
     if (Date.now() - lastLocalActionAt < REMOTE_FOLLOW_IDLE_MS) return;
     if (Date.now() < restoringGuardUntil) return;
     followingRemote = true;
+    // 跨端恢复要求「第一行是同一句」：把锚点句的顶部对齐到视口顶部，
+    // 而不是沿用对方捕获时记录的像素偏移（宽度不同，像素偏移毫无意义）。
+    const target = Object.assign({}, adv.location || {});
+    if (target.anchor) target.anchor = Object.assign({}, target.anchor, { offset: 0, alignTop: true });
+    target.alignTop = true;
     try {
-      await adapter.restoreLocation(adv.location || {});
+      await adapter.restoreLocation(target);
       renderLocation();
-      // 这里刻意不写进度：合并时已保留远端 updatedAt。若此刻写一次，
-      // 时间戳会变成「本机当下」，另一端反过来跟随，形成来回跳。
+      // 这里刻意不写进度、也不推进 actAt：合并时已保留远端的位置和 actAt。
+      // 若此刻写一次，静置端会被当成「最后操作者」，把另一端拖回来。
     } catch (e) { /* 跟随失败不影响当前阅读 */ }
     finally { followingRemote = false; }
   }

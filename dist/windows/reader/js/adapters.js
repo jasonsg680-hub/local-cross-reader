@@ -2091,6 +2091,15 @@
           if (s && s.el && s.max > 0) {
             let handled = false;
             if (anchor) handled = this._applyAnchorSync(anchor);
+            // 跨端跟随（alignTop）只认句子锚点：对方的 scrollTop/ratio 是另一套
+            // 宽度的像素，套过来必然第一行差好几行。找不到锚点宁可不动，
+            // 也不要用错误像素把位置拉偏。
+            if (!handled && location.alignTop) {
+              stableSince = 0;
+              lastTop = null;
+              requestAnimationFrame(tick);
+              return;
+            }
             if (!handled && typeof location.scrollTop === 'number' && location.scrollTop <= s.max) {
               const want = Math.round(location.scrollTop);
               if (Math.abs(s.el.scrollTop - want) > 1) this._setScrollProgrammatic(s.el, want);

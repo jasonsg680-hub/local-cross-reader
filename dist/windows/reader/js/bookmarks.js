@@ -58,12 +58,27 @@ window.Bookmarks = (function () {
     return readJson(PG_PREFIX + bookId, null);
   }
 
-  function setProgress(bookId, location) {
-    writeJson(PG_PREFIX + bookId, Object.assign({ updatedAt: Date.now() }, location));
+  // actAt = 用户最后一次「真实操作」的时间，是跨端同步仲裁的唯一依据。
+  // updatedAt 只是本机写盘时间：跟随远端、冷启动重排、resize 等程序性保存
+  // 也会写盘，但绝不能刷新 actAt，否则静置的一端会被误判成「最后操作者」，
+  // 把刚操作过的另一端拖回旧位置（典型现象：手机翻页后被电脑拖回去）。
+  function setProgress(bookId, location, actAt) {
+    const rec = Object.assign({}, location);
+    if (actAt != null) rec.actAt = actAt;
+    else if (rec.actAt == null) {
+      const prev = readJson(PG_PREFIX + bookId, null);
+      // 旧数据没有 actAt 时退回它的写盘时间，绝不能用当下时间——
+      // 否则程序性跟随会把静置端伪装成「刚刚操作过」。
+      rec.actAt = prev ? (prev.actAt != null ? prev.actAt : (prev.updatedAt || Date.now())) : Date.now();
+    }
+    rec.updatedAt = Date.now();
+    writeJson(PG_PREFIX + bookId, rec);
   }
 
+  // 仲裁时间优先取 actAt；旧数据没有 actAt 时回退到 updatedAt，保持兼容。
   function stamp(item) {
-    return Number((item && (item.updatedAt || item.createdAt || item.time || item.at)) || 0);
+    return Number((item && (item.actAt != null ? item.actAt :
+      (item.updatedAt || item.createdAt || item.time || item.at))) || 0);
   }
 
   function mergeById(local, remote) {

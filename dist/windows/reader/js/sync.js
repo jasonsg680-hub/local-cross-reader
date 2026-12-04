@@ -72,8 +72,11 @@ window.Sync = (function () {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
   }
 
+  // 与 Bookmarks.stamp 保持一致：仲裁只认 actAt（真实操作时间），
+  // updatedAt 是程序性写盘时间，不能用来判定谁最后操作。
   function stamp(item) {
-    return Number((item && (item.updatedAt || item.createdAt || item.time || item.at)) || 0);
+    return Number((item && (item.actAt != null ? item.actAt :
+      (item.updatedAt || item.createdAt || item.time || item.at))) || 0);
   }
 
   // 旧版本下载的书本地 id 是 remote_<服务器id>，现在统一用服务器 id，
