@@ -643,12 +643,87 @@
     refreshStepButtons();
   }
 
+  // ===== AI 面板当前活动提示条 =====
+  // 收起朗读控制标签时也能看到「现在在干什么」：朗读显示加载引擎/正在读哪句，
+  // 预合成显示 N/M 句。朗读态优先于预合成（用户正在听什么最重要），
+  // 预合成作为后台活动只在朗读空闲时显示。展开标签看具体行为（当前句/进度文本）。
+  let aiActivity = { source: '', state: 'idle', text: '就绪', detail: '' };
+  let ttsCurrentText = '';
+  let ttsCache = { ready: 0, nextText: '', synthText: '' }; // 缓存池真实状态（已备好/下一句/在途）
+  let ttsCurIndex = 0, ttsCurTotal = 0;
+
+  function renderAiActivity() {
+    const bar = $('#ai-activity-bar');
+    const txt = $('#ai-activity-text');
+    const detail = $('#ai-current-detail');
+    if (!bar || !txt) return;
+    txt.textContent = aiActivity.text || '就绪';
+    txt.title = aiActivity.text || '';
+    bar.classList.remove('is-busy', 'is-speaking', 'is-error', 'is-idle');
+    bar.classList.add('is-' + (aiActivity.state || 'idle'));
+    if (detail) {
+      const countEl = detail.querySelector('#ai-detail-count');
+      const sentenceEl = detail.querySelector('#ai-detail-sentence');
+      // 预合成（后台整本书）走后台进度文本；朗读态大字区分「已读取（预合成）」和「已缓存（实时）」。
+      // 预合成读取快、不会卡住，只留大字「已读取 N 句」，不显示小字指针；
+      // 实时合成才用小字显示进度指针：正在合成哪一句；没在合成时显示即将合成的那句。
+      let countText, sentenceText = '', showSentence = true;
+      if (aiActivity.source === 'prebuilt') {
+        countText = aiActivity.detail || '预合成 · 准备中…';
+        sentenceText = '正在读取：' + (ttsCache.nextText || '—');
+      } else {
+        const mode = (window.TTS && TTS.readMode) ? TTS.readMode() : 'realtime';
+        const isPre = mode === 'prebuilt';
+        countText = (isPre ? '已读取 ' : '已缓存 ') + (ttsCache.ready || 0) + ' 句';
+        if (isPre) {
+          showSentence = false;
+        } else if (ttsCache.synthText) {
+          sentenceText = '正在合成：' + ttsCache.synthText;
+        } else if (ttsCache.nextText) {
+          sentenceText = '即将合成：' + ttsCache.nextText;
+        } else {
+          sentenceText = '正在合成：—';
+        }
+      }
+      if (countEl) countEl.textContent = countText;
+      if (sentenceEl) {
+        sentenceEl.style.display = showSentence ? '' : 'none';
+        if (showSentence) sentenceEl.textContent = sentenceText;
+      }
+      detail.title = showSentence ? (countText + '\n' + sentenceText) : countText;
+    }
+  }
+
+  // 朗读侧状态：来自 TTS.onStatus。文案见 tts.js。
+  function setTtsActivity(status) {
+    const s = String(status || '');
+    const st = (window.TTS && TTS.state) ? TTS.state() : {};
+    ttsCurTotal = st.total || ttsCurTotal;
+    let state = 'idle', text = s;
+    if (/出错|失败|错误/.test(s)) state = 'error';
+    else if (/加载|重试|切换系统语音/.test(s)) state = 'busy';
+    else if (s.indexOf('朗读中') === 0) {
+      state = 'speaking';
+      text = '朗读中 · 第 ' + (ttsCurIndex + 1) + '/' + (ttsCurTotal || '?') + ' 句' +
+        (/预合成/.test(s) ? '（预合成音频）' : '（实时合成）');
+    }
+    // 状态栏常驻写明当前是预合成还是实时合成，折叠时也能看到。
+    if (state !== 'idle' && !/（预合成音频）|（实时合成）/.test(text)) {
+      const mode = (window.TTS && TTS.readMode) ? TTS.readMode() : 'realtime';
+      text = (mode === 'prebuilt' ? '预合成 · ' : '实时合成 · ') + text;
+    }
+    aiActivity = { source: 'tts', state, text, detail: '' };
+    renderAiActivity();
+  }
+
   // 停播后清掉正文里的朗读痕迹。默认只清蓝色当前句（保留已读黄）；
   // 手机端点「阅读」退出朗读模式时传 full=true，连已读黄和预合成绿线一起清掉。
   function clearReadingHighlights(full) {
     // 手机退出朗读模式（full）：打开抑制开关，让 adapters 的 MutationObserver/轮询
     // 不再把已读黄标、预合成绿线重套回来——否则清掉后隔一会又冒出来。
     if (full && document.body) document.body.dataset.ttsExited = '1';
+    // 退出朗读时一并撤掉临时留白，正文回到真实高度（滚轮纯原生）
+    if (window.readerFollowLift) window.readerFollowLift(0);
     try {
       const roots = [document];
       if (adapter && adapter.contentDocument) {
@@ -668,6 +743,7 @@
     if (bar) bar.style.width = '0%';
     const status = $('#tts-status');
     if (status) status.textContent = '已停止';
+    setTtsActivity('已停止');
     setTtsButtons('stop');
   }
   function mobileShow(name) {
@@ -1725,10 +1801,20 @@
     });
   }
 
+  // 目录 DOM 缓存：同一本书、章节数没变就不再重建上千个节点（手机上很卡），
+  // 只刷当前章高亮与语音徽标；换书/章节结构变化时才真正重建。
+  let tocRenderedKey = '';
   function renderToc() {
+    const key = currentBook ? (currentBook.id + ':' + (adapter ? adapter.chapters.length : 0)) : '';
+    if (key && key === tocRenderedKey) {
+      syncTocActive();
+      refreshTocPrebuilt();
+      return;
+    }
     renderChapterPicker();
     const list = $('#toc-list');
     list.innerHTML = '';
+    tocRenderedKey = key;
     if (!adapter) {
       list.innerHTML = '<div class="hint">打开书籍后显示目录。</div>';
       $('#toc-count').textContent = '';
@@ -2243,6 +2329,34 @@
       });
       window.addEventListener('reader-settings-applied', () => {
         freshVoiceEl.checked = Settings.get().forceFreshVoice === true;
+      });
+    }
+    // 空闲自动释放显存（仅 Windows）：勾选即实时推给 8766，服务端同时写配置文件，
+    // 下次启动仍按这次的选择执行。手机端不显示这个开关（面板 win-only）。
+    const autoVramEl = $('#set-auto-release-vram');
+    if (autoVramEl) {
+      autoVramEl.checked = settings.autoReleaseGpt !== false;
+      const policyBase = (settings.localAiUrl || 'http://127.0.0.1:8766').replace(/\/+$/, '');
+      // 服务端配置文件是权威：打开设置时读回当前策略，避免显示和实际行为打架。
+      fetch(policyBase + '/gpt/policy', { method: 'GET' })
+        .then(r => r.ok ? r.json() : Promise.reject())
+        .then(d => {
+          if (d && typeof d.autoRelease === 'boolean') {
+            autoVramEl.checked = d.autoRelease;
+            Settings.set('autoReleaseGpt', d.autoRelease);
+          }
+        }).catch(() => { /* 服务未启动时保留本机设置 */ });
+      autoVramEl.addEventListener('change', () => {
+        Settings.set('autoReleaseGpt', autoVramEl.checked);
+        fetch(policyBase + '/gpt/policy', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autoRelease: autoVramEl.checked })
+        }).then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          toast(autoVramEl.checked ? '已开启：空闲 10 分钟自动释放显存' : '已关闭：音色常驻，随时可继续合成');
+        }).catch(() => {
+          toast('已记下设置，语音服务恢复后自动生效');
+        });
       });
     }
     // 正文繁体转简体：双端通用，改完重新打开书籍生效。
@@ -2845,7 +2959,7 @@
           ? '（合计 ' + agg.voices.length + ' 种音色）' : '';
         bits.push('电脑已合成 ' + realBook.done + ' 句' + voicesPart + ' · ' +
                   Prebuilt.formatBytes(realBook.bytes) + (fl ? '（' + fl + '）' : ''));
-        if (realBook.missing) bits.push('清单残留 ' + realBook.missing + ' 句（无音频，不计入）');
+        if (realBook.missing) bits.push('清单待合成 ' + realBook.missing + ' 句（尚未生成音频）');
       } else if (hashes.length) {
         // 电脑暂时连不上时用清单兜底，并标明不是实时统计
         bits.push('电脑已合成 ' + hashes.length + ' 句 · ' +
@@ -2953,7 +3067,7 @@
   }
   let prebuiltPollTimer = null;
   let lastPrebuiltAggSig = '';   // 汇总音频变化时强制刷新朗读清单（手机也会跟着更新）
-  function setPrebuiltStatus(text, percent) {
+  function setPrebuiltStatus(text, percent, realState) {
     const el = $('#prebuilt-status');
     if (el && text) el.textContent = text;
     const bar = $('#prebuilt-progress-bar');
@@ -2970,6 +3084,28 @@
         : mini.textContent === '失败' ? '预合成失败：点开「预合成」查看原因'
           : mini.textContent === '加载中' ? '正在读取本书预合成状态…'
             : mini.textContent ? '预合成进度：' + mini.textContent : '预合成状态';
+    }
+    // 活动提示条：只反映「此刻正在干什么」——朗读中不抢显示（听什么最重要），
+    // 预合成也只在真有任务在跑（running/loading/cancelling）时才显示进度数字。
+    // 任务结束（done/取消/未预合成）立刻清回就绪，不再常驻「预合成 N/M 句」让人误以为还在跑。
+    if (aiActivity.state !== 'speaking') {
+      let pbText = '', pbState = 'idle';
+      const running = realState === 'running' || realState === 'cancelling' || realState === 'loading';
+      if (running && /正在加载语音引擎/.test(text)) { pbText = '预合成 · 正在加载语音引擎…'; pbState = 'busy'; }
+      else if (running && /正在预合成|正在收集|正在下载|正在提交|正在读取/.test(text)) {
+        const m = text.match(/(\d+)\s*\/\s*(\d+)\s*句/);
+        pbText = m ? ('预合成 · ' + m[1] + '/' + m[2] + ' 句') : '预合成 · 准备中…';
+        pbState = 'busy';
+      }
+      // 「已预合成 N/M 句 / 已取消 / 未预合成」都是结束态，不再写进度文案。
+      if (pbText) {
+        aiActivity = { source: 'prebuilt', state: pbState, text: pbText, detail: text };
+        renderAiActivity();
+      } else if (aiActivity.source === 'prebuilt') {
+        // 之前显示的是预合成、现在没任务了 → 清回就绪，别留旧数字。
+        aiActivity = { source: '', state: 'idle', text: '就绪', detail: '' };
+        renderAiActivity();
+      }
     }
   }
   async function refreshPrebuiltStatus() {
@@ -2994,7 +3130,7 @@
       if (st.engineLoading) {
         // 模型按需加载期间还没有句子能开始合成，先明确告诉用户在等引擎，
         // 免得看着 0/N 的进度以为卡死。
-        setPrebuiltStatus('正在加载语音引擎…（首次加载约 20 秒，之后自动开始预合成）', 0);
+        setPrebuiltStatus('正在加载语音引擎…（首次加载约 20 秒，之后自动开始预合成）', 0, 'loading');
       } else if (st.state === 'running' || st.state === 'cancelling') {
         const pct = st.total ? Math.round(st.done / st.total * 100) : 0;
         // 失败原因（lastError）直接显示出来：主批次结束后会自动串行补做一次，
@@ -3004,27 +3140,23 @@
             (st.lastError ? '（' + String(st.lastError).slice(0, 80) + '）'
               : '（跑完会自动补做一次，仍失败才留到下次）')
           : '';
-        setPrebuiltStatus('正在预合成：' + st.done + ' / ' + st.total + ' 句（' + pct + '%）' + errPart, pct);
+        setPrebuiltStatus('正在预合成：' + st.done + ' / ' + st.total + ' 句（' + pct + '%）' + errPart, pct, st.state);
       } else if (st.state === 'cancelled') {
         // 取消只停后续任务，已合成音频仍完整保留在磁盘上。
         const saved = st.savedCount != null ? st.savedCount : st.done;
-        setPrebuiltStatus('已取消：本次新增 ' + st.done + ' 句，电脑已保留 ' + saved + ' 句可继续朗读；再点开始会从断处续跑。', st.total ? Math.round(st.done / st.total * 100) : 0);
+        setPrebuiltStatus('已取消：本次新增 ' + st.done + ' 句，电脑已保留 ' + saved + ' 句可继续朗读；再点开始会从断处续跑。', st.total ? Math.round(st.done / st.total * 100) : 0, 'cancelled');
       } else if (st.state === 'done' || aggDone) {
-        // 分子/分母必须同为「当前分句」口径，否则会出现「已预合成 1767/702」这种
-        // 分子超分母的错乱数字：aggDone 是磁盘上所有音色、所有历史分句音频的并集，
-        // 旧的断点/分句音频一直累积；st.total/st.done 才是当前这套分句的句数与合成数。
-        // 优先用服务端的当前分句统计；job 丢失（服务重启）时用前端朗读队列覆盖率兜底。
-        const total = st.total || 0;
-        let done = Math.min(st.done || 0, total || Infinity);
-        let covReady = false;
-        if ((!total || !st.done) && window.TTS && TTS.prebuiltCoverage) {
-          const cov = TTS.prebuiltCoverage();
-          if (cov.ready && cov.total) {
-            done = Math.min(cov.covered, cov.total);
-            covReady = true;
-          }
-        }
-        // 磁盘累计音频数（含历史分句/多音色）只作补充说明，绝不当分子。
+        // 分母必须是「全书当前分句总数」，绝不能用当前已装载的朗读队列长度：
+        // 队列常只含本次打开的章节（曾因此显示 782/782 100%「将直接播放本地音频」）。
+        // 服务端 st.total 最权威；job 丢失（服务重启）时退回清单里的 total。
+        const manifestTotal = (agg && agg.manifest && Number(agg.manifest.total)) || 0;
+        const booksTotal = ((agg && agg.books) || []).reduce(
+          (mx, b) => Math.max(mx, Number(b && b.total) || 0), 0);
+        const total = Number(st.total) || manifestTotal || booksTotal;
+        // 分子优先服务端当前分句统计；查不到任务时用磁盘真实音频数兜底。
+        let done = Number(st.done) || 0;
+        if (!done && aggDone) done = Math.min(aggDone, total || Infinity);
+        if (total && done > total) done = total;
         const diskNote = aggDone && aggDone > done
           ? '（磁盘累计 ' + aggDone + ' 条音频，含历史分句/其它音色）' : '';
         if (isMobileUi()) {
@@ -3034,12 +3166,18 @@
           const pct = total ? Math.round(Math.min(local, total) / total * 100) : 100;
           const errMobile = st.errors ? '；已自动补做一次仍有 ' + st.errors + ' 句失败' : '';
           setPrebuiltStatus('电脑已合成 ' + done + ' / ' + (total || done) + ' 句' + voiceNote + diskNote + '，本机已下载 ' + local + ' 句' +
-            errMobile + '。点「下载当前书的预合成音频」可离线朗读。', pct);
+            errMobile + '。点「下载当前书的预合成音频」可离线朗读。', pct, st.state || 'done');
         } else {
           const errDone = st.errors
             ? '（已自动补做一次，仍有 ' + st.errors + ' 句失败，可稍后再点开始补做）' : '';
-          setPrebuiltStatus('已预合成 ' + done + ' / ' + (total || done) + ' 句' + voiceNote + diskNote + errDone +
-            '。朗读将直接播放本地音频。', 100);
+          const remain = total ? Math.max(0, total - done) : 0;
+          // 进度条按真实比例画：不在完成时永远给 100%。任务被服务重启/关窗口打断后
+          // done<total，必须让用户看出还差多少、并明确可续跑，否则看着像"只弄了几十句"。
+          const pctDone = total ? Math.min(100, Math.round(done * 100 / total)) : 100;
+          const tail = remain > 0
+            ? '，还有 ' + remain + ' 句未合成，点「开始预合成」会从断处续跑'
+            : '。朗读将直接播放本地音频。';
+          setPrebuiltStatus('已预合成 ' + done + ' / ' + (total || done) + ' 句' + voiceNote + diskNote + errDone + tail, pctDone, st.state || 'done');
         }
       } else {
         setPrebuiltStatus('未预合成。预合成后朗读会直接播放本地音频，无需实时等待，手机端连接本机 8766 也能使用。', 0);
@@ -3366,6 +3504,27 @@
     if (cancelBtn) cancelBtn.onclick = async () => {
       if (!currentBook) return;
       const s = Settings.get();
+      // 先查有没有真正在跑的任务：状态条亮着不代表服务端在合成（可能是 done 残留）。
+      // 没任务时明确告知，不发空取消请求，避免"点了没反应"的错觉。
+      let active = false;
+      try {
+        const st = await Prebuilt.status(currentBook.id, s.ttsVoice);
+        active = st && (st.state === 'running' || st.state === 'cancelling' || st.engineLoading);
+        if (!active && st) {
+          // 当前音色查不到在跑的，再扫一眼这本书其它音色有没有在跑。
+          const base = (s.localAiUrl || 'http://127.0.0.1:8766').replace(/\/+$/, '');
+          const r = await fetch(base + '/prebuilt/jobs', { cache: 'no-store' });
+          const data = r.ok ? await r.json() : null;
+          active = !!(data && (data.jobs || []).some(j =>
+            j && String(j.bookId) === String(currentBook.id) &&
+            (j.state === 'running' || j.state === 'cancelling')));
+        }
+      } catch (e) { /* 服务连不上就按 status 结果走，不再默认当成有任务 */ }
+      if (!active) {
+        toast('当前没有在跑的预合成任务，无需取消');
+        refreshPrebuiltStatus();
+        return;
+      }
       await Prebuilt.cancel(currentBook.id, s.ttsVoice);
       toast('已请求取消预合成');
       refreshPrebuiltStatus();
@@ -3495,7 +3654,39 @@
   function bindAiAccordion() {
     const panel = document.querySelector('.panel[data-panel="ai"]');
     if (!panel) return;
-    const blocks = Array.prototype.slice.call(panel.querySelectorAll('details'));
+    // 朗读控制标签不参与手风琴：点开后不自动合上，也不合掉别的块，用户要能一直看着控制区。
+    // 它单独记忆展开状态；只有「预合成 / 朗读设置」两块仍互斥。
+    const control = panel.querySelector('#tts-control-fold');
+    const blocks = Array.prototype.slice.call(panel.querySelectorAll('details'))
+      .filter(d => d !== control);
+    if (control) {
+      // 朗读控制标签独立于状态条：用它自己的 summary 开合，点开不自动合上、记忆状态。
+      try { control.open = localStorage.getItem('reader.ttsControl.open') === '1'; } catch (e) { /* ignore */ }
+      control.addEventListener('toggle', () => {
+        try { localStorage.setItem('reader.ttsControl.open', control.open ? '1' : '0'); } catch (e) { /* ignore */ }
+        requestAnimationFrame(updateAiTopHeight);
+      });
+    }
+    // 点状态条 = 展开/收起紧跟在它自己下面的当前句详情框（不再是朗读控制标签）。
+    // 详情框只跟随状态条位置，全文完整显示；展开状态单独记忆。
+    const bar = $('#ai-activity-bar');
+    const detail = $('#ai-current-detail');
+    if (bar && detail) {
+      let detailOpen = false;
+      try { detailOpen = localStorage.getItem('reader.aiDetail.open') === '1'; } catch (e) { /* ignore */ }
+      const setDetailOpen = (v) => {
+        detail.classList.toggle('is-open', v);
+        bar.classList.toggle('is-expanded', v);
+        requestAnimationFrame(updateAiTopHeight);
+      };
+      setDetailOpen(detailOpen);
+      bar.onclick = () => {
+        detailOpen = !detail.classList.contains('is-open');
+        try { localStorage.setItem('reader.aiDetail.open', detailOpen ? '1' : '0'); } catch (e) { /* ignore */ }
+        setDetailOpen(detailOpen);
+      };
+    }
+    renderAiActivity();
     if (blocks.length < 2) return;
     blocks.forEach(d => {
       d.addEventListener('toggle', () => {
@@ -3688,6 +3879,15 @@
       onStart(unit, index) {
         markUserAction(); // 正在朗读算本机活动，跟随要等停下来
         const total = TTS.state().total || 1;
+        // 活动提示条：记录当前朗读句，展开标签即可看到具体文本
+        ttsCurIndex = index; ttsCurTotal = total;
+        ttsCurrentText = unit && unit.text ? unit.text : '';
+        // 每读一句主动同步一次缓存池：命中缓存的句子不会重新入队，
+        // 光靠 onSynthQueue 会漏掉「消费掉一句、备货数减一」的变化。
+        if (window.TTS && TTS.cacheStatus) {
+          ttsCache = TTS.cacheStatus();
+          renderAiActivity();
+        }
         setTtsButtons('play');
         const _pb = $('#tts-progress-bar'); if (_pb) _pb.style.width = Math.round((index / total) * 100) + '%';
         if (adapter && adapter.highlight) {
@@ -3752,8 +3952,20 @@
           updateLocation();
         }
       },
+      // 缓存池/合成队列变化：把真实备货状态交给详情框显示
+      onSynthQueue(info) {
+        ttsCache = info && typeof info === 'object'
+          ? info
+          : { ready: 0, nextText: '', synthText: String(info || '') };
+        renderAiActivity();
+      },
       onStatus(status) {
         $('#tts-status').textContent = status;
+        // 活动提示条：朗读状态（含加载引擎/正在读第几句）汇总后显示
+        setTtsActivity(status);
+        // 末尾抬升只在朗读期间存在：停止/暂停/读完立即清零，回到原生滚动。
+        const speaking = String(status).indexOf('朗读中') === 0;
+        if (!speaking && window.readerFollowLift) window.readerFollowLift(0);
         // 朗读停止/暂停后撤掉 epub.js 归零保护窗，避免挡住换章、切书时正常的回到章首。
         if (/停止|暂停/.test(String(status))) window.__ttsFollowUntil = 0;
         // 重新开始朗读：解除「退出朗读模式」时设的标记抑制，已读/预合成标记恢复正常显示。
@@ -3769,6 +3981,7 @@
         // 勾选「只朗读当前一章」：不管队列里有没有下一章，读完本章就停。
         if (Settings.get().onlyCurrentChapter) {
           $('#tts-status').textContent = '本章已读完';
+          setTtsActivity('本章已读完');
           const _pb = $('#tts-progress-bar'); if (_pb) _pb.style.width = '100%';
           setTtsButtons('stop');
           toast('当前章节已读完，已按设置停止');
@@ -3785,6 +3998,7 @@
           return;
         }
         $('#tts-status').textContent = '已完成';
+        setTtsActivity('已完成');
         const _pb = $('#tts-progress-bar'); if (_pb) _pb.style.width = '100%';
         setTtsButtons('stop');
         toast('朗读完成');
@@ -3792,6 +4006,7 @@
       onError(message) {
         toast(message);
         $('#tts-status').textContent = '出错';
+        setTtsActivity('出错');
         setTtsButtons('stop');
       }
     });
@@ -3914,6 +4129,8 @@
     // 正文句子都带 data-tts 索引；抽屉侧栏里的按钮不作处理。
     window.readerOnUnitTap = event => {
       if (!isMobileUi()) return;
+      // 点「阅读」退出朗读后不再因点句子重新起读；只有显式朗读按钮/选区浮标能开始。
+      if (document.body && document.body.dataset.ttsExited === '1') return;
       const el = event.target && event.target.closest ? event.target.closest('.tts-unit[data-tts]') : null;
       if (!el) return;
       // 手机端已去掉选区浮动框：点句子就从该句朗读（startFromUnitIndex 会清掉选区）。
@@ -4091,22 +4308,10 @@
         turnPage(dy > 0 ? 1 : -1);
         return;
       }
-      // 章末留白只有朗读能进：TXT/MOBI 滚轮向下到「正文末尾」(max-留白) 就拦下这一下，
-      // 让原生滚动自然停在正文末尾，不事后硬拉回（会弹跳、落点随内容变）。
-      const vp = $('#viewport');
-      let atNext = adapter.isAtEnd && adapter.isAtEnd();
-      if (vp) {
-        const max = Math.max(0, (vp.scrollHeight || 0) - (vp.clientHeight || 0));
-        const contentEnd = Math.max(0, max - vp.clientHeight * 0.75);
-        atNext = contentEnd <= 2 || (vp.scrollTop || 0) >= contentEnd - 2;
-      }
-      const atPrev = adapter.isAtStart && adapter.isAtStart();
-      if ((dy > 0 && atNext) || (dy < 0 && atPrev)) {
-        event.preventDefault();
-        // 用户要求（所有格式）：滚动模式滚到本章顶/底就停住，绝不自动切到下一章/上一章。
-        // 换章只能用「上一章/下一章」按钮或目录点击。
-        return;
-      }
+      // 滚动模式章内滚轮一律交给浏览器原生，滚到正文顶/底自然停住，不切章也不拦。
+      // 原「章末留白门禁」已整套移除：留白现在只在朗读期间注入，非朗读时没有留白区可进。
+      // 换章只能用「上一章/下一章」按钮或目录点击。
+      return;
     }, { passive: false });
 
     // 手机手指左右滑翻页（EPUB 由 epub.js 自己处理 iframe 内的触摸）
@@ -4120,11 +4325,13 @@
       if (!adapter) { toast('请先打开一本书'); return; }
       await copyToClipboard(await adapter.getChapterText(), false, '已复制本章内容');
     }
-    // 右上角复制菜单：点按钮弹出选择，选完执行并收起。
+    // 右上角复制按钮：点一下先直接复制整章，同时把菜单弹出来；
+    // 只需要本屏时，再点菜单里的「复制本屏」覆盖剪贴板即可。
     const copyBtn = $('#btn-copy');
     if (copyBtn) copyBtn.onclick = () => {
       const sheet = $('#more-sheet'); if (sheet) sheet.classList.add('hidden');
-      toggleCopyFloat();
+      doCopyChapter();
+      toggleCopyFloat(true);
     };
     const copyClose = $('#btn-copy-close');
     if (copyClose) copyClose.onclick = () => toggleCopyFloat(false);
@@ -4169,6 +4376,30 @@
       };
       const mmClose = $('#mm-close');
       if (mmClose) mmClose.onclick = hideModelManager;
+    }
+
+    // 服务管理器入口（仅 Windows 壳）：独立窗口查看服务状态与预合成任务。
+    const smEntry = $('#service-manager-entry');
+    const smBtn = $('#btn-service-manager');
+    if (smEntry && smBtn && isWinShell) {
+      smEntry.classList.add('win-visible');
+      smBtn.onclick = () => {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage({ type: 'open-manager' });
+        }
+      };
+    }
+
+    // 通用设置里的显存开关：win-only 默认 display:none，必须显式加 win-visible
+    // 才会在 Windows 壳里显示（手机端保持隐藏）。
+    if (isWinShell) {
+      const vramToggle = $('#set-auto-release-vram');
+      const vramLabel = vramToggle && vramToggle.closest('.win-only');
+      if (vramLabel) vramLabel.classList.add('win-visible');
+      const generalPanel = document.querySelector('.panel[data-panel="general"]');
+      if (generalPanel) {
+        generalPanel.querySelectorAll('.hint.win-only').forEach(el => el.classList.add('win-visible'));
+      }
     }
 
     $('#viewport').addEventListener('scroll', () => {
@@ -4257,6 +4488,7 @@
     // 同步模块要知道「本机正在读哪本书」，仅在启动恢复窗口内保护它。
     window.readerCurrentBookId = () => currentBook && currentBook.id;
     window.readerStartupGuard = () => Date.now() - appBootAt < 12000;
+    window.readerTestHighlight = (i) => { if (adapter && adapter.highlight) return adapter.highlight(i, true); };
     // 安卓 onPause 走这里：除了记阅读进度，必须同时记下当前界面，
     // 否则在运行界面切后台时 WebView 若不触发 visibilitychange，重开就回书架。
     window.readerSaveUiState = () => { try { saveUiState(); } catch (e) {} };

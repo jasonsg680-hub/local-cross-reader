@@ -250,6 +250,53 @@ bool SendAll(SOCKET s, const char* data, size_t len) {
     return true;
 }
 
+// 端口是否有人监听（连一下 127.0.0.1，短超时）。服务管理器用来探测 8766/9880-9883。
+bool PortListening(unsigned short port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    DWORD ms = 120;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+    bool ok = connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
+    closesocket(s);
+    return ok;
+}
+
+// 向本地服务发一个极简 GET，取回响应体（只取 body，跳过 header）。带超时，失败返回空串。
+// 服务管理器用来读 8766 /health 的引擎信息；失败不影响端口探测结果。
+std::string LocalGetJson(unsigned short port, const std::string& path) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return "";
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    // 8766 忙时 /health 可能要 1 秒（合成任务占着 GIL），250ms 会误判成服务不可用；
+    // 给 1.5 秒，聚合接口本身在后台线程，不会卡 UI。
+    DWORD ms = 1500;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ms, sizeof(ms));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof(ms));
+    if (connect(s, (sockaddr*)&addr, sizeof(addr)) != 0) { closesocket(s); return ""; }
+    std::string req = "GET " + path + " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if (!SendAll(s, req.data(), req.size())) { closesocket(s); return ""; }
+    std::string all;
+    char buf[2048];
+    while (true) {
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        all.append(buf, (size_t)n);
+        if (all.size() > 1 << 20) break; // 上限 1MB，防止异常响应
+    }
+    closesocket(s);
+    size_t sep = all.find("\r\n\r\n");
+    if (sep == std::string::npos) return "";
+    return all.substr(sep + 4);
+}
+
 void EnsureDir(const std::wstring& dir) {
     CreateDirectoryW(dir.c_str(), nullptr);
 }
@@ -408,6 +455,12 @@ void HttpServer::HandleClient(SOCKET client) {
     }
 }
 
+// 书在磁盘上的实际文件名：新书用原名（原名.扩展名），老书回退 id.type。
+static std::string BookFileName(const std::string& file, const std::string& id, const std::string& type) {
+    if (!file.empty()) return file;
+    return id + "." + type;
+}
+
 std::map<std::string, HttpServer::BookMeta> HttpServer::LoadMeta() const {
     std::map<std::string, BookMeta> out;
     std::ifstream f(metaFile_);
@@ -425,6 +478,9 @@ std::map<std::string, HttpServer::BookMeta> HttpServer::LoadMeta() const {
         m.type = fields[2];
         m.size = strtoull(fields[3].c_str(), nullptr, 10);
         m.addedAt = fields.size() > 4 ? strtoull(fields[4].c_str(), nullptr, 10) : 0;
+        // 第 6 列是磁盘实际文件名（原名.扩展名）。老记录没有这列 → 留空，
+        // 读写时回退到 id.type，保证升级后原有书照常可用。
+        m.file = fields.size() > 5 ? fields[5] : "";
         out[m.id] = m;
     }
     return out;
@@ -434,7 +490,8 @@ void HttpServer::SaveMeta(const std::map<std::string, BookMeta>& meta) const {
     std::ofstream f(metaFile_, std::ios::trunc);
     for (const auto& pair : meta) {
         const BookMeta& m = pair.second;
-        f << m.id << '\t' << SafeName(m.name) << '\t' << m.type << '\t' << m.size << '\t' << m.addedAt << '\n';
+        f << m.id << '\t' << SafeName(m.name) << '\t' << m.type << '\t' << m.size << '\t' << m.addedAt
+          << '\t' << SafeName(m.file) << '\n';
     }
 }
 
@@ -482,37 +539,60 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
         return res;
     }
 
+    // 服务管理器：一次拿到 8765/8766/9880-9883 的存活状态 + 8766 引擎信息。
+    // 主服务自身(8765)能响应这个请求，必然是活的；其余端口用 connect 探测。
+    if (path == "/api/services/status" && req.method == "GET") {
+        bool p8766 = PortListening(8766);
+        bool p9880 = PortListening(9880), p9881 = PortListening(9881), p9882 = PortListening(9882);
+        bool p9883 = PortListening(9883);
+        // /health 的 JSON 原样嵌进 engine 字段；读不到就给空对象，不影响端口状态。
+        std::string health = p8766 ? LocalGetJson(8766, "/health") : "";
+        if (health.empty() || health[0] != '{') health = "{}";
+        std::string body = "{\"ok\":true,\"services\":{"
+            "\"main\":{\"port\":8765,\"up\":true,\"address\":\"" + JsonEscape(LanIp()) + "\"},"
+            "\"tts\":{\"port\":8766,\"up\":" + (p8766 ? "true" : "false") + "},"
+            "\"gpt\":{\"ports\":{\"9880\":" + (p9880 ? "true" : "false")
+                + ",\"9881\":" + (p9881 ? "true" : "false")
+                + ",\"9882\":" + (p9882 ? "true" : "false")
+                + ",\"9883\":" + (p9883 ? "true" : "false") + "}}"
+            "},\"engine\":" + health + "}";
+        res.body.assign(body.begin(), body.end());
+        return res;
+    }
+
     if (path == "/api/library" && req.method == "GET") {
         auto meta = LoadMeta();
         // 只列出真正存在书文件的记录。meta.tsv 里可能残留文件已丢失的旧条目，
         // 若原样列出，手机能看到却下载 404，桌面端补传也会误判"已在书库"而跳过。
-        std::set<std::string> existing;
+        // 磁盘上真实存在的文件名集合。新方案下文件名是原名（不等于 bookId），
+        // 所以按「实际文件名」比对，而不是按 id。
+        std::set<std::string> existingFiles;
         WIN32_FIND_DATAW fd = {};
         std::wstring pattern = booksDir_ + L"\\*";
         HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
             do {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                std::wstring fileName(fd.cFileName);
-                size_t dot = fileName.find_last_of(L'.');
-                std::string id = dot == std::wstring::npos ? WideToUtf8(fileName) : WideToUtf8(fileName.substr(0, dot));
-                existing.insert(id);
-                if (meta.find(id) == meta.end()) {
-                    BookMeta m;
-                    m.id = id;
-                    m.name = WideToUtf8(fileName);
-                    m.type = dot == std::wstring::npos ? "" : WideToUtf8(fileName.substr(dot + 1));
-                    m.size = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-                    meta[id] = m;
-                }
+                existingFiles.insert(WideToUtf8(std::wstring(fd.cFileName)));
             } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
         std::string body = "{\"ok\":true,\"books\":[";
         bool first = true;
-        for (const auto& pair : meta) {
-            if (existing.find(pair.first) == existing.end()) continue;
-            const BookMeta& m = pair.second;
+        // 同一本书可能因重复导入留下多个 id 指向同一文件：列表只显示一份，
+        // 从源头避免「桌面书库」里堆满同名副本。取最新一条代表。
+        std::set<std::string> listed;
+        std::vector<const BookMeta*> ordered;
+        for (const auto& pair : meta) ordered.push_back(&pair.second);
+        std::sort(ordered.begin(), ordered.end(), [](const BookMeta* a, const BookMeta* b) {
+            return a->addedAt > b->addedAt;
+        });
+        for (const BookMeta* pm : ordered) {
+            const BookMeta& m = *pm;
+            std::string fn = BookFileName(m.file, m.id, m.type);
+            if (existingFiles.find(fn) == existingFiles.end()) continue;
+            std::string dedupKey = fn + "|" + std::to_string(m.size);
+            if (!listed.insert(dedupKey).second) continue;
             if (!first) body += ',';
             first = false;
             body += "{\"id\":\"" + JsonEscape(m.id) + "\",\"name\":\"" + JsonEscape(m.name)
@@ -556,16 +636,51 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
             type = ext.empty() ? "txt" : ext.substr(1);
         }
         if (type != "txt" && type != "epub" && type != "pdf" && type != "mobi" && type != "azw3") type = "txt";
-        std::wstring target = booksDir_ + L"\\" + Utf8ToWide(id) + L"." + Utf8ToWide(type);
-        if (!WriteFileBinary(target, req.body)) {
-            res.status = 500;
-            std::string body = "{\"error\":\"写入失败\"}";
-            res.body.assign(body.begin(), body.end());
-            return res;
-        }
         auto meta = LoadMeta();
+
+        // 去重：同名 + 同大小视为同一本书。若磁盘上已有同名同大小的书，直接复用它的文件，
+        // 只把 bookId 换成这次上传的 id（手机进度按自己的 id 连续），不重复写盘。
+        // 这样从源头避免「一本书被存成几十个 UUID 副本」。
+        std::string reusedFile;
+        for (const auto& pair : meta) {
+            const BookMeta& old = pair.second;
+            if (pair.first == id) continue;
+            if (old.name == name && old.size == req.body.size()) {
+                std::string fn = BookFileName(old.file, old.id, old.type);
+                if (!fn.empty()) {
+                    std::wstring oldPath = booksDir_ + L"\\" + Utf8ToWide(fn);
+                    std::vector<unsigned char> dummy;
+                    if (ReadFileBinary(oldPath, dummy)) { reusedFile = fn; break; }
+                }
+            }
+        }
+        std::string fileName = reusedFile;
+        if (fileName.empty()) {
+            // 用原名当文件名，方便用户在文件夹里直接按书名管理。
+            std::string base = name;
+            size_t dot = base.find_last_of('.');
+            if (dot != std::string::npos) base = base.substr(0, dot);
+            if (base.empty()) base = "book";
+            fileName = SafeName(base + "." + type);
+            // 同名但不同书（大小不同）时加 id 短前缀，避免覆盖。
+            for (const auto& pair : meta) {
+                if (pair.first != id && BookFileName(pair.second.file, pair.second.id, pair.second.type) == fileName
+                    && pair.second.size != req.body.size()) {
+                    fileName = SafeName(base + "_" + id.substr(0, 8) + "." + type);
+                    break;
+                }
+            }
+            std::wstring target = booksDir_ + L"\\" + Utf8ToWide(fileName);
+            if (!WriteFileBinary(target, req.body)) {
+                res.status = 500;
+                std::string body = "{\"error\":\"写入失败\"}";
+                res.body.assign(body.begin(), body.end());
+                return res;
+            }
+        }
         BookMeta m;
         m.id = id; m.name = name; m.type = type; m.size = req.body.size(); m.addedAt = NowMs();
+        m.file = fileName;
         meta[id] = m;
         SaveMeta(meta);
         std::string body = "{\"ok\":true,\"id\":\"" + JsonEscape(id) + "\",\"name\":\"" + JsonEscape(name)
@@ -594,56 +709,51 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
 
     if (path.rfind("/api/book/", 0) == 0) {
         std::string id = SafeId(path.substr(10));
-        std::wstring pattern = booksDir_ + L"\\" + Utf8ToWide(id) + L".*";
+        auto meta = LoadMeta();
+        std::string file = meta.count(id) ? BookFileName(meta[id].file, meta[id].id, meta[id].type) : (id + ".*");
+        std::wstring target = booksDir_ + L"\\" + Utf8ToWide(file);
         if (req.method == "DELETE") {
-            // 老书可能只剩 meta.tsv 记录、文件早已不在；这种情况也必须能删掉记录。
-            WIN32_FIND_DATAW fd = {};
-            HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                do {
-                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                    std::wstring fileName(fd.cFileName);
-                    size_t dot = fileName.find_last_of(L'.');
-                    if (dot != std::wstring::npos && WideToUtf8(fileName.substr(0, dot)) == id) {
-                        DeleteFileW((booksDir_ + L"\\" + fileName).c_str());
-                    }
-                } while (FindNextFileW(h, &fd));
-                FindClose(h);
+            // 去重后多个 id 可能指向同一文件：只有没有其它条目引用它时才删文件。
+            bool referenced = false;
+            for (const auto& pair : meta) {
+                if (pair.first != id && BookFileName(pair.second.file, pair.second.id, pair.second.type) == file) { referenced = true; break; }
             }
-            auto meta = LoadMeta();
+            if (!referenced) {
+                std::vector<unsigned char> dummy;
+                if (ReadFileBinary(target, dummy)) DeleteFileW(target.c_str());
+            }
             meta.erase(id);
             SaveMeta(meta);
             std::string body = "{\"ok\":true}";
             res.body.assign(body.begin(), body.end());
             return res;
         }
-        WIN32_FIND_DATAW fd = {};
-        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
-        std::wstring found;
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                std::wstring fileName(fd.cFileName);
-                size_t dot = fileName.find_last_of(L'.');
-                if (dot != std::wstring::npos && WideToUtf8(fileName.substr(0, dot)) == id) {
-                    found = fileName;
-                    break;
-                }
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
-        }
-        if (found.empty()) {
-            res.status = 404;
-            std::string body = "{\"error\":\"书籍不存在\"}";
-            res.body.assign(body.begin(), body.end());
-            return res;
+        std::vector<unsigned char> data;
+        if (!ReadFileBinary(target, data)) {
+            // 老书兜底：按 id.* 找一次（兼容还没有 file 列的旧记录）。
+            WIN32_FIND_DATAW fd = {};
+            HANDLE h = FindFirstFileW((booksDir_ + L"\\" + Utf8ToWide(id) + L".*").c_str(), &fd);
+            std::wstring found;
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    std::wstring fn(fd.cFileName);
+                    if (WideToUtf8(fn.substr(0, fn.find_last_of(L'.'))) == id) { found = fn; break; }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            if (found.empty()) {
+                res.status = 404;
+                std::string body = "{\"error\":\"书籍不存在\"}";
+                res.body.assign(body.begin(), body.end());
+                return res;
+            }
+            target = booksDir_ + L"\\" + found;
+            ReadFileBinary(target, data);
         }
         if (req.method == "GET") {
-            std::vector<unsigned char> data;
-            ReadFileBinary(booksDir_ + L"\\" + found, data);
-            std::string ext = WideToUtf8(found.substr(found.find_last_of(L'.')));
-            auto meta = LoadMeta();
-            std::string name = meta.count(id) ? meta[id].name : WideToUtf8(found);
+            std::string ext = WideToUtf8(target.substr(target.find_last_of(L'.')));
+            std::string name = meta.count(id) ? meta[id].name : WideToUtf8(target.substr(target.find_last_of(L'\\') + 1));
             res.contentType = GuessMime(ext);
             res.extraHeaders = "Content-Disposition: attachment; filename=\"" + JsonEscape(name) + "\"";
             res.body = data;

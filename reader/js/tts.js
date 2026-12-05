@@ -17,6 +17,8 @@ window.TTS = (function () {
   // 实际发声通道。engine() 返回的是"配置的引擎"，AI 失败回退后两者会不一致，
   // 暂停/恢复必须按真正发声的通道来操作，否则点暂停会只对空的 HTML Audio 生效。
   let activeChannel = null;
+  // 当前句走的是整本书预合成（本地 MP3）还是实时合成，给状态栏/详情框区分文案。
+  let readMode = 'realtime';
   let info = {};
   let cachedVoices = [];
   let localAiReady = false;
@@ -68,6 +70,8 @@ window.TTS = (function () {
     onStatus: () => {},
     onError: () => {},
     onNotice: () => {},
+    // 实时合成队列变化：队首就是「正在缓存/正在合成」的那一句，给 AI 面板详情框显示。
+    onSynthQueue: () => {},
     // 当前句播放进度（0~1）。仅音频渠道有可靠进度；用于长句跨页时按字数比例提前翻页。
     onProgress: () => {}
   };
@@ -122,8 +126,18 @@ window.TTS = (function () {
 
   // 模型未就绪时先把状态栏改成加载提示；合成请求在服务端会等待模型加载完成。
   // 加载期间每 2 秒问一次 /health，就绪后再恢复「朗读中」。
+  // 点朗读时确认要用 GPT 音色但模型还没就绪：打一个轻量预热请求让服务端
+  // 立即后台拉起模型，和朗读页准备/清单读取并行，缩短首句的加载等待。
+  function warmGptVoice(voice) {
+    if (!isGptVoice(voice) || engineReadyFor(voice)) return;
+    fetch(localAiBase() + '/gpt/warm', {
+      method: 'POST', headers: { 'X-Voice': voice }
+    }).catch(function () { /* 预热失败不影响后续正常合成 */ });
+  }
+
   function notifyEngineLoading(voice) {
     if (!isGptVoice(voice) || engineReadyFor(voice)) return;
+    warmGptVoice(voice);
     callbacks.onStatus('正在加载语音引擎…');
     if (enginePollTimer) return;
     enginePollTimer = setInterval(() => {
@@ -316,6 +330,70 @@ window.TTS = (function () {
 
   // 预合成缓冲：播放当前句时后台连续合成后面几句，句间无需等待接口返回
   const audioCache = new Map();
+  // 实时合成串行队列：朗读有严格先后，服务端虽已串行，但前端一次性并行发
+  // 当前句+后几句时，请求到达顺序可能颠倒（后句先到就被先合成）。这里把所有
+  // 实时合成请求排成一条链，先请求者先合成，当前句永远在其预取句之前。
+  let synthChain = Promise.resolve();
+  // 排队等待实时合成的句子文本快照（队首=正在合成，其后=依次排队）。
+  // 只用于给服务管理器显示「当前 + 接下来几句」，不参与合成逻辑。
+  const synthQueue = [];
+  // 每句（按朗读 id 隔离）的合成失败重试次数：偶发失败重试一次，仍失败就跳过继续。
+  const synthRetryCounts = new Map();
+  // 每条实时合成请求的唯一 ID：发给服务端，再用它查 /live/status 精准判定这句到底怎么了。
+  let synthReqSeq = 0;
+  // 缓存池真实状态：已备好可播的连续句数 + 即将读的下一句全文 + 在途合成队首。
+  // 详情框用它显示「已缓存 N 句 / 下一句」，慢读时稳定、倍速时如实反映跟不上。
+  function cacheStatus() {
+    let ready = 0, nextText = '';
+    for (let k = index + 1; k < units.length && ready < PREFETCH_MAX_AHEAD + 4; k++) {
+      const entry = audioCache.get(audioCacheKey(k));
+      if (!entry || !entry.audio) break;
+      ready++;
+      if (!nextText) nextText = String((units[k] && units[k].text) || '');
+    }
+    return {
+      ready: ready,
+      nextText: nextText,
+      synthText: synthQueue.length ? synthQueue[0].text : ''
+    };
+  }
+  function reportSynthQueue() {
+    // 缓存池/队列变化都通知面板刷新详情框（合成完成出队、入队、清池都会走到这里）。
+    try { callbacks.onSynthQueue(cacheStatus()); } catch (e) { /* ignore */ }
+    try {
+      fetch(localAiBase() + '/live/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          queue: synthQueue.slice(0, 4).map(function (x) { return String(x.text || '').slice(0, 120); })
+        })
+      }).catch(function () { /* 管理器没开或服务未起都不影响朗读 */ });
+    } catch (e) { /* ignore */ }
+  }
+  function enqueueSynth(job, text) {
+    // 存完整句：详情框要显示全文不截断；只在给管理器的队列快照里截断。
+    const item = { text: String(text || '') };
+    synthQueue.push(item);
+    const run = function () {
+      reportSynthQueue();  // 轮到这句时队首就是「正在合成」，先报一次
+      return job();
+    };
+    const result = synthChain.then(run, run);
+    // 链上任何一环失败都不能阻断后续句（各自 .catch 已处理）。
+    synthChain = result.catch(() => {});
+    const done = function () {
+      const at = synthQueue.indexOf(item);
+      if (at >= 0) synthQueue.splice(at, 1);
+      reportSynthQueue();
+    };
+    result.then(done, done);
+    return result;
+  }
+  function clearSynthQueue() {
+    if (!synthQueue.length) return;
+    synthQueue.length = 0;
+    reportSynthQueue();
+  }
   // 实时朗读向前预合成的句数：按后面几句的累计字数动态决定。
   // 固定 5 句时，若连续几句都很短（如「嗯。」「好的。」），5 句音频加起来
   // 才几秒，来不及撑到下一批合成，句间就会卡。短句多预取几句、长句保持 5 句。
@@ -399,7 +477,12 @@ window.TTS = (function () {
     prebuiltLoading = Prebuilt.load(info.bookId, s.ttsVoice)
       .then(m => {
         prebuiltManifest = m || null;
-        if (m) diag('INFO', '已加载整本书预合成清单：' + Object.keys(m.entries || {}).length + ' 句（直接播放本地 MP3）');
+        if (m) {
+          diag('INFO', '已加载整本书预合成清单：' + Object.keys(m.entries || {}).length + ' 句（直接播放本地 MP3）');
+          // 首次进朗读时 prewarm() 在清单加载前跑过一次，那时还没 manifest 直接返回了。
+          // 清单到手后补预热当前句+下一句音频，点朗读/句间衔接不用现等网络取 MP3。
+          if (!playing && units.length) prewarm();
+        }
         return prebuiltManifest;
       })
       .catch(() => { prebuiltManifest = null; return null; })
@@ -434,6 +517,7 @@ window.TTS = (function () {
   function clearAudioCache() {
     audioCache.forEach(entry => releaseAudioEntry(entry));
     audioCache.clear();
+    clearSynthQueue();
   }
 
   function pruneAudioCache() {
@@ -451,7 +535,7 @@ window.TTS = (function () {
     } catch (e) { /* ignore */ }
   }
 
-  function prepareAudio(i) {
+  function prepareAudio(i, warmOnly) {
     const unit = units[i];
     if (!unit) return Promise.reject(new Error('没有可朗读的内容'));
     const key = audioCacheKey(i);
@@ -488,6 +572,14 @@ window.TTS = (function () {
         .catch(err => {
           if (audioCache.get(key) === entry) audioCache.delete(key);
           releaseAudioEntry(entry);
+          // 预热阶段（清单刚到手、还没点朗读）失败很常见：此刻 8766 可能没起、
+          // 本机音频还没下载。此时若把 hash 加进 prebuiltFailed，这句本次会话
+          // 再也不会走预合成，只能落到手机系统语音（不认 GPT 音色名就彻底没声）。
+          // 预热失败只静默放弃，点真正朗读时还会重试。
+          if (warmOnly) {
+            diag('INFO', '预热预合成音频暂不可用，点朗读时重试: ' + errText(err));
+            return Promise.reject(err);
+          }
           diag('WARN', '预合成音频读取失败，回退实时合成: ' + errText(err));
           prebuiltFailed.add(h);
           return prepareAudio(i);
@@ -495,39 +587,117 @@ window.TTS = (function () {
       audioCache.set(key, entry);
       return entry.promise;
     }
-    entry.promise = fetch(localAiBase() + '/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller ? controller.signal : undefined
-    })
-      .then(resp => {
-        if (!resp.ok) return responseDetail(resp).then(d => { throw new Error(d); });
-        return resp.json();
-      })
-      .then(data => {
-        let src = data.audioUrl || '';
-        if (!src && data.audio) {
-          // GPT-SoVITS 可能返回 mp3，按服务端给出的真实 MIME 播放
-          const mime = data.mime || 'audio/wav';
-          src = 'data:' + mime + ';base64,' + String(data.audio).replace(/^data:[^;]+;base64,/, '');
+    // 判定策略：不靠「等了多少秒」猜失败，而是用 requestId 查服务端真实状态。
+    // 发出请求后 1.5 秒起按间隔查 /live/status：
+    //   - 这句在服务端 activeReqId/queuedReqIds → 正在做/排队 → 继续等（冷启动慢也不误判）
+    //   - 这句在 doneReqIds → 服务端已完成、只是响应还在回传 → 继续等
+    //   - 这句在 failedReqIds，或四种状态都没有它 → 失败/没接到/被跳过 → 立即中止本请求重试
+    // 另留一个很长的兜底超时，仅当连状态都查不到、服务端整体卡死时才最终放弃。
+    const WATCH_GRACE_MS = (typeof window !== 'undefined' && window.__synthWatchDelay) || 1500;
+    const WATCH_EVERY_MS = (typeof window !== 'undefined' && window.__synthWatchEvery) || 1200;
+    const HARD_TIMEOUT_MS = (typeof window !== 'undefined' && window.__synthTimeoutMs) || 120000;
+    const requestId = 'r' + (++synthReqSeq) + '_' + i;
+    payload.requestId = requestId;
+    let hardTimer = null;
+    let watchTimer = null;
+    let watchStopped = false;
+    let synthLost = false;
+    let fetchAbortCtrl = null;   // 本次 /tts 请求的中止器，watch 判定失败时用它中断
+    const doFetch = () => {
+      if (controller && controller.signal.aborted) throw new Error('已取消');
+      // 兜底超时与「停止朗读」controller 并联：任一触发都中断本次请求。
+      let signal = controller ? controller.signal : undefined;
+      if (typeof AbortController !== 'undefined') {
+        fetchAbortCtrl = new AbortController();
+        const abortCtrl = fetchAbortCtrl;
+        hardTimer = setTimeout(() => {
+          diag('WARN', '第 ' + i + ' 句兜底超时（' + Math.round(HARD_TIMEOUT_MS / 1000) +
+            ' 秒仍无明确状态），放弃');
+          synthLost = true;
+          abortCtrl.abort();
+        }, HARD_TIMEOUT_MS);
+        if (controller && typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+          signal = AbortSignal.any([controller.signal, abortCtrl.signal]);
+        } else if (controller) {
+          if (controller.signal.aborted) abortCtrl.abort();
+          else controller.signal.addEventListener('abort', () => abortCtrl.abort(), { once: true });
+          signal = abortCtrl.signal;
+        } else {
+          signal = abortCtrl.signal;
         }
-        if (!src) throw new Error('接口未返回音频，响应=' + JSON.stringify(data).slice(0, 300));
-        // 提前创建并 load Audio，让浏览器边播放当前句边解码下一句
-        const audio = new Audio(src);
-        audio.preload = 'auto';
-        try { audio.load(); } catch (e) { /* ignore */ }
-        entry.audio = audio;
-        entry.src = src;
-        entry.duration = data.duration;
-        pruneAudioCache();
-        return entry;
+      }
+      const stopWatch = () => {
+        watchStopped = true;
+        if (watchTimer) { clearTimeout(watchTimer); watchTimer = null; }
+        if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+      };
+      // 按服务端状态判定这句的结局。查询失败不据此下结论，下次再查。
+      const watch = () => {
+        if (watchStopped) return;
+        fetch(localAiBase() + '/live/status', { method: 'GET' })
+          .then(resp => { if (!resp.ok) throw new Error('status'); return resp.json(); })
+          .then(st => {
+            if (watchStopped || !st) return;
+            const done = st.doneReqIds || [];
+            const failed = st.failedReqIds || [];
+            const queued = st.queuedReqIds || [];
+            const active = st.activeReqId || '';
+            if (done.indexOf(requestId) >= 0 || active === requestId || queued.indexOf(requestId) >= 0) {
+              // 正在合成 / 排队 / 服务端已完成只是响应在回传——都继续等，不误判
+              watchTimer = setTimeout(watch, WATCH_EVERY_MS);
+              return;
+            }
+            // 既不在完成/在做/排队，服务端还明确报了失败（failedReqIds 有它或状态为空但已过宽限）
+            diag('WARN', '第 ' + i + ' 句按服务端状态判定为失败/未接到（reqId=' + requestId +
+              '，state=' + (st.state || '?') + '），中止本请求重试');
+            synthLost = true;
+            try { if (fetchAbortCtrl) fetchAbortCtrl.abort(); } catch (e) { /* ignore */ }
+          })
+          .catch(() => { if (!watchStopped) watchTimer = setTimeout(watch, WATCH_EVERY_MS); });
+      };
+      watchTimer = setTimeout(watch, WATCH_GRACE_MS);
+      return fetch(localAiBase() + '/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: signal
       })
-      .catch(err => {
-        if (audioCache.get(key) === entry) audioCache.delete(key);
-        releaseAudioEntry(entry);
-        throw err;
-      });
+        .then(resp => {
+          if (!resp.ok) return responseDetail(resp).then(d => { throw new Error(d); });
+          return resp.json();
+        })
+        .then(data => {
+          stopWatch();
+          let src = data.audioUrl || '';
+          if (!src && data.audio) {
+            // GPT-SoVITS 可能返回 mp3，按服务端给出的真实 MIME 播放
+            const mime = data.mime || 'audio/wav';
+            src = 'data:' + mime + ';base64,' + String(data.audio).replace(/^data:[^;]+;base64,/, '');
+          }
+          if (!src) throw new Error('接口未返回音频，响应=' + JSON.stringify(data).slice(0, 300));
+          // 提前创建并 load Audio，让浏览器边播放当前句边解码下一句
+          const audio = new Audio(src);
+          audio.preload = 'auto';
+          try { audio.load(); } catch (e) { /* ignore */ }
+          entry.audio = audio;
+          entry.src = src;
+          entry.duration = data.duration;
+          pruneAudioCache();
+          return entry;
+        })
+        .catch(err => {
+          stopWatch();
+          if (audioCache.get(key) === entry) audioCache.delete(key);
+          releaseAudioEntry(entry);
+          if (synthLost) {
+            const e = new Error('合成失败（服务端状态判定）');
+            e.synthTimeout = true;
+            throw e;
+          }
+          throw err;
+        });
+    };
+    entry.promise = enqueueSynth(doFetch, unit.text);
     audioCache.set(key, entry);
     return entry.promise;
   }
@@ -559,7 +729,9 @@ window.TTS = (function () {
       if (audioCache.has(audioCacheKey(next))) continue;
       // 手机端绝不因预取触发实时 AI 合成，只取已经存在的本地 MP3。
       if (!aiOkay && !canPrefetchAudio(next)) continue;
-      prepareAudio(next).then(() => {
+      // 预取后句同样是非当前句：网络抖动导致失败不该永久把它打成系统语音，
+      // 轮到它真正朗读时还会重试预合成。
+      prepareAudio(next, true).then(() => {
         diag('INFO', (canPrefetchAudio(next) ? '已预取预合成音频' : '已预合成') +
           '第 ' + next + ' 句（提前 ' + step + ' 句），可无缝衔接');
       }).catch(err => {
@@ -598,7 +770,8 @@ window.TTS = (function () {
       // 打开书就预热本来是好事，但 GPT 音色会因此把模型拉进显存；
       // 用户还没点朗读就占几 GB，这里跳过，等真正朗读时再按需加载。
       if (aiOkay && !prebuiltHit && isGptVoice(warmVoice) && !engineReadyFor(warmVoice)) return;
-      prepareAudio(n).then(() => {
+      // warmOnly：预热失败不加入 prebuiltFailed，点朗读时仍会重试预合成。
+      prepareAudio(n, true).then(() => {
         diag('INFO', '预热第 ' + n + ' 句完成（顺序 ' + (pos + 1) + '/' + order.length + '）');
       }).catch(err => {
         diag('WARN', '预热第 ' + n + ' 句失败: ' + errText(err));
@@ -663,6 +836,8 @@ window.TTS = (function () {
     // 预合成音频是本地文件（电脑端走 exe 自带 8765），不依赖 8766 合成服务。
     // 命中预合成时即使 8766 没起/模型没加载，也照常播放，绝不降级到系统语音。
     const prebuiltHit = hasPrebuilt(unit.text, unit.legacyText) && prefersPrebuilt();
+    // 无论是否命中预合成，只要当前音色是 GPT 且模型没就绪，就尽早触发后台加载。
+    warmGptVoice(settings.ttsVoice);
     if (!localAiReady && !prebuiltHit) {
       // 没有预合成兜底（尤其勾选了「强制用当前音色」），8766 可能正在启动。
       // 先显示加载提示，再等服务就绪后合成；只有服务确实起不来才回退系统语音。
@@ -684,10 +859,12 @@ window.TTS = (function () {
     const currentIndex = index;
     diag('INFO', '请求本地 AI 合成第 ' + currentIndex + ' 句 voice=' + settings.ttsVoice +
       ' rate=' + settings.rate + ' pitch=' + settings.pitch + ' 文本长度=' + String(unit.text || '').length);
-    // 当前句合成请求已发出（最高优先级），立刻按 下一句 → 下下句 顺序预取，
-    // 不等当前句播放。当前句合成完即播，句间无需等待接口。
+    // 当前句必须最先入合成队列（enqueueSynth 先入先合成），否则预取句会
+    // 抢在当前句前面合成，表现为「点了这句却先合成后面几句」。
+    // 先把当前句入队，再按 下一句 → 下下句 顺序预取。
+    const currentPromise = prepareAudio(currentIndex);
     if (playing && id === String(currentId)) prefetchNext();
-    prepareAudio(currentIndex)
+    currentPromise
       .then(entry => {
         if (!playing || id !== String(currentId)) return;
         // 暂停期间合成才完成：音频已进缓存，先不要播放，恢复时再从缓存取出播放。
@@ -702,11 +879,32 @@ window.TTS = (function () {
         return playPreparedAudio(entry, id);
       })
       .catch(err => {
-        // 本地服务调用失败，回退到系统语音（提示语在 fallbackWithNotice 中给出）
-        localAiReady = false;
-        diag('ERR', '本地 AI 合成失败: ' + errText(err));
         if (!playing || id !== String(currentId)) return;
-        fallbackWithNotice(unit, id, errText(err));
+        // 关键：一句合成失败绝不代表整个 AI 服务挂了。
+        // 以前这里置 localAiReady=false，导致后面所有句都不是 local-ai，
+        // 被降级到系统语音（电脑上没中文音色→不发声、完成回调不触发→卡死），
+        // 表现为「这句卡住、后面几句也不读」。现在只针对本句处理，不动全局。
+        const reason = (err && err.synthTimeout) ? '合成超时' : errText(err);
+        const retryKey = currentIndex + '|' + id;
+        const tried = synthRetryCounts.get(retryKey) || 0;
+        if (tried < 1) {
+          // 偶发失败（引擎抖动/网络瞬间中断）：重试本句一次，保证内容不丢。
+          synthRetryCounts.set(retryKey, tried + 1);
+          diag('WARN', '第 ' + currentIndex + ' 句' + reason + '，重试一次');
+          callbacks.onStatus('正在重试本句…');
+          setTimeout(() => {
+            if (playing && id === String(currentId)) speakWithLocalAi(units[currentIndex], id);
+          }, 200);
+          return;
+        }
+        // 重试仍失败：跳过这一句、直接读下一句，保证朗读连贯不中断。
+        // 只在右上角消息里记录哪句被跳过，绝不降级到没中文音色的系统语音卡住。
+        synthRetryCounts.delete(retryKey);
+        diag('WARN', '第 ' + currentIndex + ' 句重试后仍失败（' + reason + '），跳过继续下一句');
+        if (typeof callbacks.onNotice === 'function') {
+          callbacks.onNotice('一句朗读失败已跳过：' + briefReason(unit.text || '').slice(0, 40));
+        }
+        chunkDone(id);
       });
   }
 
@@ -839,16 +1037,18 @@ window.TTS = (function () {
         legacySkip = n;
         if (n) diag('INFO', '第 ' + index + ' 句用旧断句音频（原文整句），播完跳过后续 ' + n + ' 个拆出的短句');
       }
-      // 手机从 IndexedDB 读一句预合成音频要百毫秒级；不等当前句播完就先备好
-      // 后几句，句间才能像电脑一样无缝衔上。
+      // 当前句先入队，后几句再预取：预取绝不能抢在当前句前面被合成/读取，
+      // 否则点朗读时先备后几句、当前句最后才轮到。
+      const currentPromise = prepareAudio(currentIndex);
       if (playing && id === String(currentId)) prefetchNext();
-      prepareAudio(currentIndex)
+      currentPromise
         .then(entry => {
           if (!playing || id !== String(currentId)) return;
           if (paused) return; // 暂停期间只缓存，恢复时从缓存播放
           diag('INFO', '第 ' + currentIndex + ' 句命中整本书预合成，优先播放本地 MP3（不经 AI 服务）');
           // 明确告诉用户这句用的是本地预合成音频，不是当前音色实时合成，
           // 免得听起来像「换了音色却没生效」而分不清到底有没有用上预合成。
+          readMode = 'prebuilt';
           if (callbacks.onStatus) callbacks.onStatus('朗读中 · 预合成');
           return playPreparedAudio(entry, id);
         })
@@ -860,6 +1060,7 @@ window.TTS = (function () {
       return;
     }
     // 未命中预合成：这句是实时合成/系统语音，状态别残留上一句的「预合成」。
+    readMode = 'realtime';
     if (callbacks.onStatus) callbacks.onStatus('朗读中');
     const mode = engine();
     if (mode === 'local-ai') speakWithLocalAi(unit, id);
@@ -956,6 +1157,11 @@ window.TTS = (function () {
       resumeEngine();
     }
     callbacks.onStatus('朗读中');
+    // 恢复朗读时立即重报当前句：暂停/恢复不走 onStart，正文高亮和详情框会停在上一句，
+    // 要等下一句才刷新。这里补一次 UI 同步（只更新高亮/进度，不重复触发播放）。
+    if (units[index]) {
+      try { callbacks.onStart(units[index], index); } catch (e) { /* ignore */ }
+    }
   }
 
   function stop() {
@@ -1143,6 +1349,10 @@ window.TTS = (function () {
     getVoices: () => cachedVoices,
     checkLocalAi,
     localAiReady: () => localAiReady,
+    // 缓存池真实状态（已就绪句数/下一句/在途队首），给 AI 面板详情框显示。
+    cacheStatus: () => cacheStatus(),
+    // 当前句走预合成还是实时合成，给面板区分「已读取 / 已缓存」文案。
+    readMode: () => readMode,
     // 供预合成面板判断模型是否已就绪（只读，不触发加载）
     engineState: () => ({
       gptReady: !!(localAiHealth && localAiHealth.gptReady),

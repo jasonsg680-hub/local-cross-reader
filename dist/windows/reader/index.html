@@ -37,7 +37,7 @@
     <button class="tool-btn" id="btn-search" title="搜索书中文字"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></span><span class="tool-label">搜索</span></button>
     <button class="tool-btn" id="btn-info" title="消息记录"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span><span class="tool-label">消息</span><span class="info-dot" hidden></span></button>
     <button class="tool-btn" id="btn-copy" title="复制正文（本屏 / 本章）" aria-pressed="false"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="tool-label">复制</span></button>
-    <button class="tool-btn" id="btn-look" title="阅读设置（字号 / 行距 / 主题），边调边看效果" aria-pressed="false"><span class="tool-ico">Aa</span><span class="tool-label">设置</span></button>
+    <button class="tool-btn" id="btn-look" title="文字排版（字号 / 行距 / 主题），边调边看效果" aria-pressed="false"><span class="tool-ico">Aa</span><span class="tool-label">文本</span></button>
     <button class="tool-btn mobile-only" id="btn-mobile-play" title="播放/暂停朗读"><span class="tool-ico"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg></span></button>
     <button class="tool-btn mobile-speed-btn" id="btn-speed" title="播放倍速（只改播放速度，不重合成）"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fast"/></svg></span><span class="tool-label">倍速</span></button>
     <button class="tool-btn win-only" id="btn-fit-window" title="窗口贴合：上方贴紧屏幕、下方贴任务栏、宽度占屏 66%"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fit"/></svg></span><span class="tool-label">贴合窗口</span></button>
@@ -84,6 +84,7 @@
         <button class="tab" data-panel="history">历史</button>
         <button class="tab" data-panel="ai">AI朗读</button>
         <button class="tab" data-panel="sync">同步</button>
+        <button class="tab" data-panel="general">通用设置</button>
       </nav>
 
       <section class="panel active" data-panel="library">
@@ -112,23 +113,40 @@
       <section class="panel" data-panel="ai">
         <div class="ai-sticky-top">
         <div class="panel-head"><span>AI 朗读</span><span id="tts-status" class="badge">就绪</span></div>
-        <div class="ai-controls">
-          <button class="play-btn" id="tts-playpause"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg><span class="js-ttslabel">开始朗读</span></button>
-          <button class="ctrl-btn" id="tts-stop">⏹ 停止</button>
+        <!-- 当前活动提示条：常驻，收起控制区也能看到「现在在干什么」。
+             预合成显示 N/M 句，实时朗读显示加载引擎 / 正在读哪一句。 -->
+        <div id="ai-activity-bar" class="ai-activity-bar" title="点开查看当前句全文">
+          <span id="ai-activity-dot" class="ai-activity-dot"></span>
+          <span id="ai-activity-text" class="ai-activity-text">就绪</span>
         </div>
-        <div class="ai-step-row">
-          <button class="ctrl-btn" id="tts-prev" title="跳到上一句并朗读">⏮ 上一句</button>
-          <button class="ctrl-btn" id="tts-next" title="跳到下一句并朗读">下一句 ⏭</button>
+        <!-- 跟随状态条的当前句详情框：大字是缓存/读取句数，小字是正在处理哪一句 -->
+        <div class="ai-current-detail" id="ai-current-detail" title="当前正在处理的句子">
+          <div class="detail-count" id="ai-detail-count">已缓存 0 句</div>
+          <div class="detail-sentence" id="ai-detail-sentence">正在合成：—</div>
         </div>
-        <label class="check auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本章</span></label>
-        <div class="speed-control desktop-speed-row" title="只改变播放速度，不重合成、不改音色">
-          <div class="speed-control-head"><span>播放加速</span><span id="playback-rate-val" class="val">1.0x</span></div>
-          <input type="range" id="playback-rate" min="50" max="300" step="5">
-        </div>
-        <div class="speed-control mobile-speed-row mobile-only" title="只改变播放速度，不重合成、不改音色">
-          <div class="speed-control-head"><span>播放加速（倍速）</span><span id="mobile-playback-rate-val" class="val">1.0x</span></div>
-          <input type="range" id="mobile-playback-rate" min="50" max="300" step="5">
-        </div>
+        <!-- 朗读控制收进标签：点开不自动合上、可手动合上、记忆展开状态。里面只放控制按钮。 -->
+        <details class="tts-control-fold" id="tts-control-fold">
+          <summary class="fold-summary"><span class="desktop-label">朗读控制</span><span class="mobile-label">朗读控制</span></summary>
+          <div class="details-body">
+          <div class="ai-controls">
+            <button class="play-btn" id="tts-playpause"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg><span class="js-ttslabel">开始朗读</span></button>
+            <button class="ctrl-btn" id="tts-stop">⏹ 停止</button>
+          </div>
+          <div class="ai-step-row">
+            <button class="ctrl-btn" id="tts-prev" title="跳到上一句并朗读">⏮ 上一句</button>
+            <button class="ctrl-btn" id="tts-next" title="跳到下一句并朗读">下一句 ⏭</button>
+          </div>
+          <label class="check auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本章</span></label>
+          <div class="speed-control desktop-speed-row" title="只改变播放速度，不重合成、不改音色">
+            <div class="speed-control-head"><span>播放加速</span><span id="playback-rate-val" class="val">1.0x</span></div>
+            <input type="range" id="playback-rate" min="50" max="300" step="5">
+          </div>
+          <div class="speed-control mobile-speed-row mobile-only" title="只改变播放速度，不重合成、不改音色">
+            <div class="speed-control-head"><span>播放加速（倍速）</span><span id="mobile-playback-rate-val" class="val">1.0x</span></div>
+            <input type="range" id="mobile-playback-rate" min="50" max="300" step="5">
+          </div>
+          </div>
+        </details>
         </div>
         <!-- 朗读进度条已移除（用户不需要）：JS 里对 #tts-progress-bar 的写入均做了空值保护 -->
         <details class="prebuilt-block" id="prebuilt-details">
@@ -202,6 +220,9 @@
               <button class="mini-btn" id="btn-model-manager" title="打开语音模型下载器：下载模型、检查是否安装正确、暂停/继续下载"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>安装 / 检查语音模型</button>
               <span id="model-manager-status" class="badge">—</span>
             </div>
+            <div class="model-manager-entry win-only" id="service-manager-entry">
+              <button class="mini-btn" id="btn-service-manager" title="打开服务管理器：查看本机服务状态与预合成任务，可取消正在进行的合成"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg>服务管理器</button>
+            </div>
             <label>语音引擎
               <select id="set-tts-engine"><option value="auto">自动（推荐，优先 AI 自然语音）</option><option value="local-ai">AI 自然语音（本地，神经合成）</option><option value="windows">Windows 离线语音</option><option value="android">安卓离线语音</option><option value="system">浏览器本地语音</option><option value="ai">自定义 AI 语音接口</option></select>
             </label>
@@ -255,6 +276,14 @@
         <div id="remote-list" class="list"></div>
         <div class="hint">同一 Wi-Fi 下会自动连上电脑。书在下面点「下载」进书架、点「打开」直接读；同步内容与进度自动进行。</div>
       </section>
+
+      <section class="panel" data-panel="general">
+        <div class="panel-head"><span>通用设置</span></div>
+        <div class="settings-group">
+          <label class="check auto-sync-toggle win-only"><input type="checkbox" id="set-auto-release-vram" checked><span>空闲时自动释放显存</span></label>
+          <div class="hint win-only">GPT 音色空闲 10 分钟自动退出、回收显存；下次朗读会自动重新加载。取消勾选后会一直留着，随时能接着合成。</div>
+        </div>
+      </section>
     </aside>
 
     <main id="reader">
@@ -305,8 +334,8 @@
     </div>
   </div>
 
-  <div id="look-float" class="look-float hidden" aria-label="阅读设置（边调边看效果）">
-    <div class="look-float-head"><span>阅读设置</span>
+  <div id="look-float" class="look-float hidden" aria-label="文字排版（边调边看效果）">
+    <div class="look-float-head"><span>文字排版</span>
       <span class="look-float-actions"><button class="mini-btn" id="btn-reset-settings">恢复默认</button><button class="look-float-close" id="btn-look-close" title="收起设置窗">×</button></span>
     </div>
     <div class="look-float-body settings-group">
@@ -347,7 +376,7 @@
   <div id="more-sheet" class="more-sheet hidden">
     <button data-panel="bookmarks"><span><svg class="ico" aria-hidden="true"><use href="#i-bookmark"/></svg></span>书签</button>
     <button data-panel="history"><span><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg></span>历史</button>
-    <button data-panel="settings"><span><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg></span>设置</button>
+    <button data-panel="general"><span><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg></span>通用设置</button>
     <button data-panel="sync"><span><svg class="ico" aria-hidden="true"><use href="#i-sync"/></svg></span>同步</button>
     <button id="btn-app-update" class="mobile-only"><span><svg class="ico" aria-hidden="true"><use href="#i-upload"/></svg></span>检查更新</button>
   </div>

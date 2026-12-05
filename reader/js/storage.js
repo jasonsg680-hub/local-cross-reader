@@ -1,22 +1,30 @@
 /* 本地书籍库：IndexedDB 保存原始文件，离线可用 */
 window.BookStore = (function () {
   const DB_NAME = 'local-reader';
+  // v5：新增 prebuiltMeta 轻量仓库——只存文本/hash/大小，不含音频 blob。
+  // 手机列清单/算占用/查 hash 只读它，不再 getAll 把上万条 MP3 blob 一起反序列化（实测 11500 句要 926ms）。
   // v4：新增 zhConv 仓库——繁简转换结果持久化保存到本机，重启软件不用重算。
-  const VERSION = 4;
+  const VERSION = 5;
   let dbPromise = null;
 
   function open() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (ev) => {
         const db = req.result;
+        const oldVersion = ev.oldVersion || 0;
         if (!db.objectStoreNames.contains('books')) {
           db.createObjectStore('books', { keyPath: 'id' });
         }
         // 手机端从电脑下载的本机预合成音频：key 为 bookId|voice|hash，离线可读。
         if (!db.objectStoreNames.contains('prebuilt')) {
           db.createObjectStore('prebuilt', { keyPath: 'key' });
+        }
+        // 轻量元数据：与音频 blob 分离，列清单时只读它，避免把整本书 MP3 一次性读进内存。
+        // key 与 prebuilt 一致；升级时把旧 prebuilt 里的元数据回填一次（见下方 oldVersion 处理）。
+        if (!db.objectStoreNames.contains('prebuiltMeta')) {
+          db.createObjectStore('prebuiltMeta', { keyPath: 'key' });
         }
         // 解析结果缓存（TXT 解码+分章）：key 含书ID/大小/规则版本，重开大书不重复解析。
         if (!db.objectStoreNames.contains('parseCache')) {
@@ -25,6 +33,25 @@ window.BookStore = (function () {
         // 繁简转换结果：key=繁体原文，value=简体。持久化保存，重启软件仍可直接读取。
         if (!db.objectStoreNames.contains('zhConv')) {
           db.createObjectStore('zhConv', { keyPath: 'k' });
+        }
+        // v4→v5：把旧音频库里每条的元数据回填到轻量表（一次性，旧数据才需要）。
+        // 只取文本类字段，绝不把 blob 搬过去。
+        if (oldVersion < 5 && oldVersion > 0 && db.objectStoreNames.contains('prebuilt')) {
+          const tx = ev.target.transaction;
+          const oldStore = tx.objectStore('prebuilt');
+          const metaStore = tx.objectStore('prebuiltMeta');
+          const cursorReq = oldStore.openCursor();
+          cursorReq.onsuccess = () => {
+            const cur = cursorReq.result;
+            if (!cur) return;
+            const it = cur.value || {};
+            metaStore.put({
+              key: it.key, bookId: it.bookId, voice: it.voice, hash: it.hash,
+              text: it.text, size: it.size, duration: it.duration,
+              format: it.format, mime: it.mime, downloadedAt: it.downloadedAt
+            });
+            cur.continue();
+          };
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -79,26 +106,49 @@ window.BookStore = (function () {
       return run('readwrite', store => store.clear());
     },
     // ---- 本机预合成音频（手机从电脑下载） ----
+    // 音频 blob 存 prebuilt，元数据存 prebuiltMeta。两表在同一事务里一起写。
     putPrebuilt(item) {
-      return run('readwrite', store => store.put(item), 'prebuilt');
+      return open().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(['prebuilt', 'prebuiltMeta'], 'readwrite');
+        tx.objectStore('prebuilt').put(item);
+        tx.objectStore('prebuiltMeta').put({
+          key: item.key, bookId: item.bookId, voice: item.voice, hash: item.hash,
+          text: item.text, size: item.size, duration: item.duration,
+          format: item.format, mime: item.mime, downloadedAt: item.downloadedAt
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('预合成写入失败'));
+        tx.onabort = () => reject(tx.error || new Error('预合成写入中止'));
+      }));
     },
     getPrebuilt(key) {
       if (!key) return Promise.resolve(null);
       return run('readonly', store => store.get(key), 'prebuilt');
     },
+    // 只读轻量表：不再反序列化音频 blob（11500 句从 926ms 降到几十 ms）。
+    // 带前缀时用 key 范围查询，让数据库只返回这本书的记录，不再 getAll+JS 全量 filter。
     listPrebuilt(prefix) {
-      return run('readonly', store => store.getAll(), 'prebuilt').then(list => {
-        if (!prefix) return list;
-        return (list || []).filter(item => item && item.key && item.key.indexOf(prefix) === 0);
-      });
+      if (!prefix) return run('readonly', store => store.getAll(), 'prebuiltMeta');
+      return run('readonly', store => {
+        const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
+        return store.getAll(range);
+      }, 'prebuiltMeta');
     },
     clearPrebuilt(prefix) {
-      if (!prefix) return run('readwrite', store => store.clear(), 'prebuilt');
+      const meta = () => run('readwrite', store => store.clear(), 'prebuiltMeta');
+      if (!prefix) return Promise.all([
+        run('readwrite', store => store.clear(), 'prebuilt'), meta()
+      ]);
       return this.listPrebuilt(prefix).then(list => {
-        const tx = run('readwrite', store => {
-          (list || []).forEach(item => store.delete(item.key));
-        }, 'prebuilt');
-        return tx;
+        const keys = (list || []).map(it => it && it.key).filter(Boolean);
+        return open().then(db => new Promise((resolve, reject) => {
+          const tx = db.transaction(['prebuilt', 'prebuiltMeta'], 'readwrite');
+          const a = tx.objectStore('prebuilt'), b = tx.objectStore('prebuiltMeta');
+          keys.forEach(k => { a.delete(k); b.delete(k); });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('预合成清理失败'));
+          tx.onabort = () => reject(tx.error || new Error('预合成清理中止'));
+        }));
       });
     },
     estimatePrebuiltBytes(prefix) {

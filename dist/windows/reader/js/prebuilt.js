@@ -496,10 +496,15 @@ window.Prebuilt = (function () {
       const entries = Object.create(null);
       (list || []).forEach(item => {
         if (!item || !item.hash) return;
+        // 记下每条音频的真实音色：取文件时按 bookId|真实音色|hash 精确命中，
+        // 不再退化成全表 find（切章首句卡的根因之一）。
         entries[item.hash] = {
           text: norm(item.text), duration: item.duration || 0,
-          size: item.size || 0, file: 'local'
+          size: item.size || 0, file: 'local',
+          voice: item.voice || '', voices: item.voice ? [item.voice] : []
         };
+        // 建 hash → 存储 key 索引，供 voice='*' 时单条命中（无需全表扫）
+        if (item.key) localHashKey.set((bookId || '') + '|' + item.hash, item.key);
       });
       return { bookId: bookId, voice: voice === '*' ? '*' : voice, entries: entries,
                source: 'local', total: Object.keys(entries).length };
@@ -565,25 +570,52 @@ window.Prebuilt = (function () {
     return m;
   }
 
+  const statusProbeAt = Object.create(null);
   async function status(bookId, voice) {
     const idle = { state: 'idle', total: 0, done: 0, errors: 0 };
     const useVoice = resolvedVoice(bookId, voice);
-    const url = apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId || '') +
-      '&voice=' + encodeURIComponent(useVoice || '');
+    const ask = async (v) => {
+      const r = await apiFetch(apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId || '') +
+        '&voice=' + encodeURIComponent(v || ''));
+      return r.ok ? await r.json() : null;
+    };
     try {
-      const resp = await apiFetch(url);
-      if (!resp.ok) return idle;
-      const st = await resp.json();
-      // 用设置里的音色查不到时，探测电脑上真实的合成音色再查一次
-      if ((!st || st.state === 'idle') && !detectedVoices[bookId]) {
-        const rv = await remoteVoice(bookId);
-        if (rv && rv !== useVoice) {
-          const retry = await apiFetch(apiBase() + '/prebuilt/status?bookId=' + encodeURIComponent(bookId) +
-            '&voice=' + encodeURIComponent(rv));
-          if (retry.ok) return await retry.json();
+      const st = await ask(useVoice);
+      if (st && st.state !== 'idle') return st;
+      // 当前音色查不到任务时，不能只依赖 detectedVoices 的旧缓存（它可能记着别的书/旧音色），
+      // 否则任务明明在跑却查成 idle，前端退回用「当前朗读队列」当分母显示 782/782 100%。
+      // 直接从服务端书目里枚举这本书的所有音色，优先取正在跑的，其次取已合成最多的。
+      // 枚举音色要拉 /prebuilt/list（手机端实测 5.8 秒），不能每次轮询都做：
+      // 30 秒节流一次，且找到真实音色后记住，下次 resolvedVoice 直接用它查，不再枚举。
+      const now = Date.now();
+      if (statusProbeAt[bookId] && now - statusProbeAt[bookId] < 30000) return st || idle;
+      statusProbeAt[bookId] = now;
+      let books = [];
+      try {
+        const all = await list();
+        books = (all || []).filter(b => b && String(b.bookId) === String(bookId || ''));
+      } catch (e) { /* ignore */ }
+      for (const b of books) {
+        if (!b.voice || b.voice === useVoice) continue;
+        const r = await ask(b.voice);
+        if (r && (r.state === 'running' || r.state === 'cancelling' || r.state === 'cancelled')) {
+          rememberVoice(bookId, b.voice);
+          return r;
         }
       }
-      return st;
+      let best = '', bestDone = -1;
+      for (const b of books) {
+        if (!b.voice || b.voice === useVoice) continue;
+        if ((b.done || 0) > bestDone) { bestDone = b.done || 0; best = b.voice; }
+      }
+      if (best) {
+        const r = await ask(best);
+        if (r && r.state !== 'idle') {
+          rememberVoice(bookId, best);
+          return r;
+        }
+      }
+      return st || idle;
     } catch (e) { return idle; }
   }
 
@@ -752,6 +784,9 @@ window.Prebuilt = (function () {
   // 本次会话内的 Blob URL 缓存：同一句反复点朗读不再重复下载/解码，
   // 避免"已预合成但点开仍要等一下"的短暂延迟。切书/换音色时清空。
   const blobUrlCache = new Map();
+  // 本机音频 hash → 实际存储 key（bookId|voice|hash）。拼本地清单时顺手建好，
+  // 取音频按 hash 直接查到 key 单条读；不再每次 getAll 全表 find（切章首句卡点）。
+  const localHashKey = new Map();
   function clearAudioCache() {
     blobUrlCache.forEach(url => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } });
     blobUrlCache.clear();
@@ -766,26 +801,19 @@ window.Prebuilt = (function () {
     const useVoice = (voice && voice !== '*') ? voice : (activeVoice || voice);
     let cacheKey = localKey(bookId, useVoice, hash);
     let hit = blobUrlCache.get(cacheKey);
-    if (!hit && useVoice === '*') {
-      // 本机可能按真实音色存过（自动下载）或按 * 存过（手动下载），按 hash 全局找一次
-      for (const [k, v] of blobUrlCache) {
-        if (k.indexOf(localBookPrefix(bookId)) === 0 && k.lastIndexOf('|' + hash) === k.length - hash.length - 1) {
-          hit = v; cacheKey = k; break;
-        }
-      }
-    }
+    // voice='*' 时真实存储 key 藏在索引里，直接查到，不再遍历整个缓存。
+    const realKey = localHashKey.get((bookId || '') + '|' + hash);
+    if (!hit && realKey) hit = blobUrlCache.get(realKey);
     if (hit) return hit;
     if (window.BookStore && window.BookStore.getPrebuilt) {
       try {
-        let cached = await BookStore.getPrebuilt(cacheKey);
-        if ((!cached || !cached.blob) && useVoice === '*' && BookStore.listPrebuilt) {
-          const all = await BookStore.listPrebuilt(localBookPrefix(bookId)) || [];
-          const found = all.find(item => item && item.hash === hash && item.key);
-          if (found) cached = await BookStore.getPrebuilt(found.key);
-        }
+        // 优先按索引里的真实 key 单条读；没有索引才按当前音色 key 试。
+        const readKey = realKey || cacheKey;
+        let cached = await BookStore.getPrebuilt(readKey);
         if (cached && cached.blob) {
           const url = URL.createObjectURL(cached.blob);
-          blobUrlCache.set(cacheKey, url);
+          blobUrlCache.set(readKey, url);
+          if (realKey) localHashKey.set((bookId || '') + '|' + hash, realKey);
           return url;
         }
       } catch (e) { /* 读缓存失败则回源 */ }
@@ -805,7 +833,7 @@ window.Prebuilt = (function () {
     if (!resp || !resp.ok) throw new Error('预合成音频读取失败');
     const fixed = await fixBlobType(await resp.blob());
     const url = URL.createObjectURL(fixed.blob);
-    blobUrlCache.set(cacheKey, url);
+    blobUrlCache.set(realKey || cacheKey, url);
     return url;
   }
 

@@ -18,17 +18,31 @@
   // 返回新的 {docTop, chapter} 供下一次调用；docTop 是句子在滚动内容坐标系里的绝对位置，与 scrollTop 无关。
   function followSentenceScroll(ctx) {
     const s = ctx.s || { top: 0, max: 0, client: 0 };
+    const pad = ctx.lift || 0; // 当前已加的「大框」padding-bottom
+    // s.max 已含 padding；扣掉它才是正文的物理最大滚动位置。
+    const physMax = Math.max(0, s.max - pad);
     const absTop = s.top + ctx.rel;
+    // absTop 要扣掉 padding 带来的位移才是正文文档坐标（padding 把内容往上顶了 pad）。
+    const cleanAbsTop = absTop - pad;
     const height = ctx.elHeight || 0;
     const inView = ctx.rel >= -2 && ctx.rel + height <= s.client + 2;
     const continuous = !ctx.instant && ctx.chapter === ctx.prevChapter &&
       Number.isFinite(ctx.prevTop) && s.client > 0;
-    const wantRaw = (continuous && inView)
-      ? s.top + (absTop - ctx.prevTop)
-      : s.top + ctx.rel - ctx.aim;
-    const want = Math.max(0, Math.min(s.max, wantRaw));
+    // 「大框」：句子按起读位置算出的目标超过正文物理底部时，给滚动容器加
+    // padding-bottom（只增不减），把大框撑大，让最后几句继续顶到 aim。
+    const wantAbs = cleanAbsTop - ctx.aim;
+    const need = Math.max(0, wantAbs - physMax);
+    const newPad = Math.max(pad, need);
+    // 进入大框阶段后一律用绝对起读位置，不再用相对位移（否则最后几句越走越靠下）。
+    const inTail = newPad > 1 || need > 1;
+    const wantScroll = (continuous && inView && !inTail)
+      ? s.top + (cleanAbsTop - ctx.prevTop)
+      : wantAbs;
+    if (ctx.setLift && Math.abs(newPad - pad) > 1) ctx.setLift(newPad);
+    // padding 撑大后 s.max 会同步增大，设滚动位置时用新的 max。
+    const want = Math.max(0, Math.min(s.max + (newPad - pad), wantScroll));
     if (Math.abs(s.top - want) > 1) ctx.setTop(want);
-    return { docTop: absTop, chapter: ctx.chapter };
+    return { docTop: cleanAbsTop, chapter: ctx.chapter };
   }
 
   // 1x1 透明 GIF：MOBI 图片解析失败时用它占位，避免留下破图图标或空白塌陷。
@@ -556,6 +570,22 @@
   ];
   const SIMPLE_RE = new RegExp('[' + SIMPLE_TRAD_PAIRS.map(p => p[0]).join('') + ']', 'g');
   const TRAD_RE = new RegExp('[' + SIMPLE_TRAD_PAIRS.map(p => p[1]).join('') + ']', 'g');
+
+  // 朗读跟句的「末尾抬升」= 用户的「大框」思路：
+  // 只给原生滚动容器（TXT #viewport / EPUB .epub-container）动态加 padding-bottom，
+  // 让大框比正文小框多出一段可滚空间，最后几句就能继续顶到起读位置。
+  // 关键：EPUB 撑的是 host，不是 iframe body —— host 加 padding 不会被 epub.js 重排吞掉，
+  // iframe 高度保持不变，滚轮全程原生，也不存在两层容器 max 打架。
+  window.__readerFollowLift = 0;
+  window.readerFollowLift = function (px) {
+    const v = Math.max(0, Math.round(px || 0));
+    window.__readerFollowLift = v;
+    const content = document.querySelector('#content');
+    // 用 .epub-container 是否存在判断 EPUB（不依赖 #content 的 class，按页/滚动都可能变）。
+    const host = content && content.querySelector('.epub-container');
+    const sc = host || document.querySelector('#viewport');
+    if (sc) sc.style.paddingBottom = v ? v + 'px' : '';
+  };
 
   function cjkScore(text) {
     const sample = String(text || '').slice(0, 65536);
@@ -1111,12 +1141,14 @@
     setMode(mode) {
       this.mode = mode;
       this._followDocTop = null; // 翻页/滚动切换后布局坐标完全不同
+      if (window.readerFollowLift) window.readerFollowLift(0); // 大框 padding 按模式重算
       this.applyLayout();
     }
 
     async goToChapter(index) {
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       this.page = 0;
+      if (window.readerFollowLift) window.readerFollowLift(0); // 换章清掉上一章撑出的大框
       // 用户要求（所有格式）：点目录/切章一律从本章开头读，不按章记住上次读到哪。
       // 滚动模式切章必须先把 viewport 拉回顶部——否则 render() 换了正文但 scrollTop
       // 仍是上一章的值，点进旧章就直接落在旧位置（MOBI 复现：第2章滚到 1189，
@@ -1270,12 +1302,14 @@
           const next = followSentenceScroll({
             s: { top, max: Math.max(0, vp.scrollHeight - vp.clientHeight), client: vp.clientHeight },
             rel: er.top - vr.top, elHeight: er.height, aim,
+            lift: window.__readerFollowLift || 0,
             prevTop: this._followDocTop, prevChapter: this._followChapter,
             chapter: this.chapterIndex, instant,
             setTop: t => {
               try { vp.scrollTo({ top: t, behavior: instant ? 'auto' : 'smooth' }); }
               catch (e) { vp.scrollTop = t; }
-            }
+            },
+            setLift: v => window.readerFollowLift(v)
           });
           this._followDocTop = next.docTop;
           this._followChapter = next.chapter;
@@ -1605,11 +1639,10 @@
                   'body *{max-width:100%!important;box-sizing:border-box!important;}' +
                   'body,body *{overflow-wrap:break-word!important;word-wrap:break-word!important;}' +
                   'img,svg,table,pre,video,canvas{max-width:100%!important;height:auto!important;}' +
-                  // 章末留白：让最后几句也能按相对位置滚动，而不是被夹在视口底部。
-                  // 必须用固定 px，不能用 vh：epub.js 每次 setLayout 会改 iframe 高度，
-                  // vh 会跟着变 → body 高度变化 → RESIZE 事件 → 再次 setLayout → 反馈循环，
-                  // 表现为朗读时每句都被 epub.js 的 window.scrollTo(0) 弹回章首。
-                  'body::after{content:"";display:block;height:1600px;pointer-events:none;}'
+                  // 不用任何物理留白/::after：那会撑高 body，被 epub.js 重排吞掉并让
+                  // 滚动容器在 iframe 文档和 host 间漂移，最后几句反而顶不上去。
+                  // 末尾抬升改用对 body 的 transform 平移（readerFollowLift），不进文档高度。
+                  ''
                 : '') +
               'body>svg{display:block;width:100%!important;height:auto!important;min-height:60vh;}';
             doc.head.appendChild(style);
@@ -1623,21 +1656,11 @@
               const dy = e.deltaY;
               if (!dy) return;
               if (this.mode !== 'page') {
-                // Koodo Reader 的 scrollChapter 做法：章内滚动完全交给浏览器原生，
-                // 不 preventDefault、也不手动 scrollTop —— 原生才有完整的惯性与顺滑手感。
-                // 只在贴住章末(dy>0)/章首(dy<0)时才拦下这一下滚轮去切章，
-                // 切章走带节流的 wheelTurn，惯性尾段不会连跳多章。
-                const s = this._scrollState();
-                // 章末留白只有朗读能进：滚轮向下到「正文末尾」(max-留白) 就拦下这一下，
-                // 让原生滚动自然停在正文末尾。不再事后把 scrollTop 硬拉回——那会弹跳，
-                // 落点还随章节变化，表现为「被强制拉回某处」。朗读的程序性滚动不走 wheel。
-                const contentEnd = Math.max(0, s.max - 1600);
-                const atNextEdge = contentEnd <= 2 || s.top >= contentEnd - 2;
-                const atPrevEdge = s.max <= 2 || s.top <= 2;
-                if ((dy > 0 && atNextEdge) || (dy < 0 && atPrevEdge)) {
-                  e.preventDefault();
-                }
-                // 章内：不拦截，让 .epub-container 原生滚动；页码由它自己的 scroll 监听刷新。
+                // 滚动模式章内滚轮一律交给浏览器原生：不 preventDefault、不手动 scrollTop。
+                // 原来的「章末留白门禁」已整套移除——留白现在只在朗读期间注入，非朗读时
+                // 文档高度就是正文真实高度，滚到正文末尾自然停住，没有留白区可进也无需拦截。
+                // 门禁曾按 max 最大的 iframe 文档算 contentEnd，与实际滚动的 host 不一致，
+                // 短章 contentEnd=0 会把整章第一下滚轮就拦死，怎么打补丁都不稳。
                 return;
               }
               e.preventDefault();
@@ -2007,6 +2030,7 @@
       if (mode === this.mode) return Promise.resolve();
       this.mode = mode;
       this._followDocTop = null; // 翻页/滚动切换后 iframe 布局坐标完全不同
+      if (window.readerFollowLift) window.readerFollowLift(0); // 重建 rendition 会换 host，清掉旧 padding
       // 尚未挂载时只记录模式，mount() 会按最新 mode 构建 rendition
       if (!this.container) return Promise.resolve();
       return this.rebuildRendition();
@@ -2395,6 +2419,7 @@
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       this._followDocTop = null; // 换章后旧文档坐标失效
       window.__ttsFollowUntil = 0; // 换章要允许 epub.js 正常归零到新章开头
+      if (window.readerFollowLift) window.readerFollowLift(0); // 换章清掉上一章撑出的大框
       const href = this.chapters[this.chapterIndex].href;
       await this.safeDisplayHref(href);
       // 用户要求（所有格式）：点目录/切章从本章开头读，不按章记住位置。
@@ -2877,6 +2902,7 @@
           if (this._followDoc !== doc) { this._followDocTop = null; this._followDoc = doc; }
           const next = followSentenceScroll({
             s, rel, elHeight: elRect.height * scale, aim,
+            lift: window.__readerFollowLift || 0,
             prevTop: this._followDocTop, prevChapter: this._followChapter,
             chapter: this.chapterIndex, instant,
             setTop: t => {
@@ -2884,7 +2910,8 @@
               // unlockIframes 里的包装忽略，不让刚滚到的位置弹回章首。
               window.__ttsFollowUntil = Date.now() + 2500;
               this._setScrollTop(s.el, t);
-            }
+            },
+            setLift: v => window.readerFollowLift(v)
           });
           this._followDocTop = next.docTop;
           this._followChapter = next.chapter;

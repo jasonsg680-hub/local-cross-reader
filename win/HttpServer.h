@@ -38,6 +38,7 @@ private:
         std::string type;
         unsigned long long size = 0;
         unsigned long long addedAt = 0;
+        std::string file;   // 磁盘实际文件名（原名.扩展名）；空=老书，回退用 id.type
     };
 
     void Loop();

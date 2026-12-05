@@ -3,7 +3,7 @@ window.Settings = (function () {
   const KEY = 'reader.settings.v1';
   const TS_KEY = 'reader.settings.updatedAt';
   // 这些是「本机怎么连电脑」的配置，绝不能被另一端同步覆盖。
-  const DEVICE_KEYS = ['syncAddress', 'pcHost', 'localAiUrl'];
+  const DEVICE_KEYS = ['syncAddress', 'pcHost', 'localAiUrl', 'autoReleaseGpt'];
   // 手机端默认连这台电脑；桌面端走本机同源，不使用这个地址。
   const MOBILE_HOST = '192.168.2.8';
   const isMobile = () => !!window.AndroidTTS || location.protocol === 'file:';
@@ -36,6 +36,8 @@ window.Settings = (function () {
     // 勾选后即使已有预合成音频，朗读仍强行用当前设置的新音色实时合成；
     // 不勾选（默认）时只要句子有预合成就优先播放预合成音频。
     forceFreshVoice: false,
+    // 空闲时自动释放 GPT 音色进程回收显存（仅 Windows 有意义）。关掉后音色常驻，随时可继续合成。
+    autoReleaseGpt: true,
     syncAddress: isMobile() ? mobileBase() : '',
     pcHost: isMobile() ? MOBILE_HOST : ''
   };

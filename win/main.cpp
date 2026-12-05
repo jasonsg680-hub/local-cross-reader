@@ -29,6 +29,13 @@ static HttpServer* g_server = nullptr;
 static SapiVoice g_voice;
 static HBRUSH g_themeBrush = nullptr;
 
+// 服务管理器独立窗口：复用同一个 WebView2 environment 再开一个 controller。
+static ICoreWebView2Environment* g_env = nullptr;
+static HINSTANCE g_hInstance = nullptr;
+static HWND g_mgr_hwnd = nullptr;
+static ICoreWebView2Controller* g_mgr_controller = nullptr;
+static ICoreWebView2* g_mgr_webview = nullptr;
+
 namespace {
 
 std::wstring Utf8ToWide(const std::string& s) {
@@ -229,6 +236,38 @@ bool IsPortListening(unsigned short port) {
 
 // 从 exe 所在目录向上逐级查找相对路径（模型下载脚本、便携 Python 都在真正的项目根，
 // 而 exe 运行在 dist/windows 下，直接用 FindProjectRoot() 的结果找不到它们）。
+// 关主程序时通知 8766 停掉它拉起的 GPT 音色进程，回收数 GB 显存。
+// 8766 本身继续常驻（语音服务独立常在），只释放吃显存的 GPT 推理进程。
+static void ReleaseGptProcessesOnExit() {
+    if (!IsPortListening(8766)) return;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { WSACleanup(); return; }
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8766);
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s); WSACleanup(); return;
+    }
+    std::string body = "{\"force\":true}";
+    std::string req =
+        "POST /gpt/release HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8766\r\n"
+        "Content-Type: application/json\r\n";
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    req += "Connection: close\r\n\r\n";
+    req += body;
+    send(s, req.data(), (int)req.size(), 0);
+    // 短暂等待，让 8766 收到并执行（taskkill 需要一点时间），关窗最多多等约 0.3 秒。
+    char buf[256];
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)"\x2c\x01\x00\x00", 4); // 300ms
+    recv(s, buf, sizeof(buf), 0);
+    closesocket(s);
+    WSACleanup();
+}
+
 std::wstring FindUpward(const std::wstring& startDir, const std::wstring& rel, int maxLevels = 6) {
     std::wstring dir = startDir;
     for (int i = 0; i < maxLevels; ++i) {
@@ -350,6 +389,106 @@ void EnsureModelManager() {
     }).detach();
 }
 
+// 服务管理器独立窗口的窗口过程：只管自身大小和关闭，不影响主阅读器窗口。
+LRESULT CALLBACK ManagerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_SIZE:
+        if (g_mgr_controller) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            g_mgr_controller->put_Bounds(rc);
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_mgr_webview) { g_mgr_webview->Release(); g_mgr_webview = nullptr; }
+        if (g_mgr_controller) { g_mgr_controller->Release(); g_mgr_controller = nullptr; }
+        g_mgr_hwnd = nullptr;
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+// 打开服务管理器独立窗口：已开就前置聚焦，未开则新建窗口并复用 g_env 挂一个 WebView2。
+// 页面直接读 8765 的 /api/services/status 和 8766 的 /prebuilt/jobs，取消走 /prebuilt/cancel。
+void OpenManagerWindow(HINSTANCE hInstance) {
+    if (g_mgr_hwnd && IsWindow(g_mgr_hwnd)) {
+        ShowWindow(g_mgr_hwnd, SW_RESTORE);
+        SetForegroundWindow(g_mgr_hwnd);
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ManagerWndProc;
+        wc.hInstance = hInstance;
+        wc.lpszClassName = L"LocalReaderManagerWindow";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
+        if (RegisterClassExW(&wc)) registered = true;
+    }
+    g_mgr_hwnd = CreateWindowExW(0, L"LocalReaderManagerWindow", L"服务管理器",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 900, 760,
+        nullptr, nullptr, hInstance, nullptr);
+    if (!g_mgr_hwnd) return;
+    // 高分屏上 900x760 物理像素会显得偏小：按显示器 DPI 放大到等效逻辑尺寸，
+    // 并夹在工作区内，避免窗口比屏幕还大。
+    {
+        UINT dpi = 0;
+        HMODULE u32 = LoadLibraryW(L"user32.dll");
+        if (u32) {
+            using GetDpiFn = UINT (WINAPI *)(HWND);
+            auto getDpi = reinterpret_cast<GetDpiFn>(GetProcAddress(u32, "GetDpiForWindow"));
+            if (getDpi) dpi = getDpi(g_mgr_hwnd);
+            FreeLibrary(u32);
+        }
+        if (dpi < 96) dpi = 96;
+        int w = 900 * (int)dpi / 96;
+        int h = 760 * (int)dpi / 96;
+        RECT work{};
+        HMONITOR mon = MonitorFromWindow(g_mgr_hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+        int workW = work.right - work.left, workH = work.bottom - work.top;
+        if (workW > 200 && workH > 200) {
+            if (w > workW - 80) w = workW - 80;
+            if (h > workH - 80) h = workH - 80;
+            SetWindowPos(g_mgr_hwnd, nullptr,
+                work.left + (workW - w) / 2, work.top + (workH - h) / 2,
+                w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    ShowWindow(g_mgr_hwnd, SW_SHOW);
+    UpdateWindow(g_mgr_hwnd);
+    if (!g_env) return;  // WebView2 环境还没就绪，窗口空白但不会崩；下次点击再试。
+
+    g_env->CreateCoreWebView2Controller(
+        g_mgr_hwnd,
+        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+                if (FAILED(hr) || !controller) return S_OK;
+                if (!g_mgr_hwnd) { controller->Release(); return S_OK; }  // 窗口已关
+                g_mgr_controller = controller;
+                g_mgr_controller->AddRef();
+                controller->get_CoreWebView2(&g_mgr_webview);
+                ICoreWebView2Settings* settings = nullptr;
+                if (SUCCEEDED(g_mgr_webview->get_Settings(&settings)) && settings) {
+                    settings->put_IsWebMessageEnabled(TRUE);
+                    settings->Release();
+                }
+                RECT rc;
+                GetClientRect(g_mgr_hwnd, &rc);
+                controller->put_Bounds(rc);
+                g_mgr_webview->Navigate(L"http://127.0.0.1:8765/manager.html");
+                return S_OK;
+            }).Get());
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_SIZE:
@@ -391,6 +530,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         PostToPage("{\"type\":\"app-exit\"}");
         g_voice.Stop();
         if (g_server) g_server->Stop();
+        // 关窗回收 GPT 显存（8766 继续常驻，朗读仍可用；下次用音色会自动重加载）
+        ReleaseGptProcessesOnExit();
         DestroyWindow(hwnd);
         return 0;
 
@@ -496,6 +637,10 @@ void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
         }
     } else if (type == "open-model-manager") {
         EnsureModelManager();
+    } else if (type == "open-manager") {
+        OpenManagerWindow(g_hInstance);
+    } else if (type == "manager-cancel") {
+        // 管理器里的取消请求：页面已直接 POST 8766，这里仅预留，暂不处理。
     } else if (type == "tts-list-voices") {
         auto voices = SapiVoice::ListVoices();
         std::string json = "{\"type\":\"tts-voices\",\"voices\":[";
@@ -582,6 +727,7 @@ static void SizeStartupWindow(HWND hwnd) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     EnableDpiAwareness();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    g_hInstance = hInstance;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -652,6 +798,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                         L"本地阅读器", MB_ICONERROR);
                     return S_OK;
                 }
+                // 保存 environment 供服务管理器独立窗口复用（同一个运行时不必重复初始化）。
+                g_env = environment;
+                g_env->AddRef();
                 return environment->CreateCoreWebView2Controller(
                     g_hwnd,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -716,8 +865,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     g_voice.Stop();
     server.Stop();
     if (g_themeBrush) { DeleteObject(g_themeBrush); g_themeBrush = nullptr; }
+    if (g_mgr_hwnd && IsWindow(g_mgr_hwnd)) DestroyWindow(g_mgr_hwnd);
     if (g_webview) g_webview->Release();
     if (g_controller) g_controller->Release();
+    if (g_env) { g_env->Release(); g_env = nullptr; }
     CoUninitialize();
     return 0;
 }

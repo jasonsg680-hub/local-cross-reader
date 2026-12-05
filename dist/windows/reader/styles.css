@@ -255,6 +255,61 @@ body.sidebar-hidden #sidebar { display: none; }
 }
 /* AI 面板顶部控制区紧凑化：把这些行距收紧，避免占掉侧栏 1/4 */
 .panel[data-panel="ai"] .panel-head { margin: 2px 0 6px; }
+
+/* 当前活动提示条：常驻在朗读控制标签上方，收起时也能看到「现在在干什么」。
+   预合成显示 N/M 句，实时朗读显示加载引擎 / 正在读哪一句。 */
+.ai-activity-bar {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 20px; margin: 0 2px 8px; padding: 7px 10px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12px; line-height: 1.45; cursor: pointer; user-select: none;
+}
+.ai-activity-bar:hover { border-color: var(--border-strong); }
+/* 右侧箭头提示「点开看具体行为」 */
+.ai-activity-bar::after {
+  content: '▾'; flex: 0 0 auto; color: var(--muted); font-size: 11px;
+}
+.ai-activity-bar.is-expanded::after { content: '▴'; }
+.ai-activity-dot {
+  flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--muted); box-shadow: 0 0 0 3px rgba(185,192,203,.14);
+}
+.ai-activity-bar.is-busy .ai-activity-dot { background: var(--warning); box-shadow: 0 0 0 3px rgba(255,212,59,.18); }
+.ai-activity-bar.is-speaking .ai-activity-dot { background: var(--success); box-shadow: 0 0 0 3px rgba(81,207,102,.18); }
+.ai-activity-bar.is-error .ai-activity-dot { background: var(--danger); box-shadow: 0 0 0 3px rgba(255,123,114,.18); }
+.ai-activity-text { min-width: 0; flex: 1; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-activity-bar.is-idle .ai-activity-text { color: var(--muted); }
+
+/* 朗读控制标签：把控制按钮收进来，点开不自动合上、可手动合上。
+   展开后显示当前句等具体行为；不参与手风琴互斥（bindAiAccordion 中排除）。 */
+.panel[data-panel="ai"] details.tts-control-fold {
+  margin: 0 2px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); overflow: hidden;
+}
+.panel[data-panel="ai"] details.tts-control-fold > .details-body {
+  /* 顶部留出与标题相称的间距，避免「开始朗读/继续朗读」这种大按钮（35px 高）贴着标题被顶住；
+     本块不参与举牌子滚动（max-height:none），加 padding 不影响高度计算。 */
+  padding: 12px 10px 10px; max-height: none; overflow: visible;
+}
+/* 跟随状态条的当前句详情框：点状态条展开/收起，全文完整显示不截断。
+   默认收起（is-open 才显示）；文字整段换行，不再用 -webkit-line-clamp 裁行。 */
+.ai-current-detail {
+  display: none; margin: -2px 2px 8px; padding: 5px 9px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12px; line-height: 1.4; color: var(--muted);
+  word-break: break-word; overflow-wrap: anywhere;
+}
+.ai-current-detail.is-open { display: block; }
+/* 大字：已缓存/已读取几句（预合成 vs 实时合成分开写）；小字：正在处理哪一句 */
+.ai-current-detail .detail-count { font-size: 15px; font-weight: 600; line-height: 1.25; color: var(--text); }
+.ai-current-detail .detail-sentence {
+  margin-top: 3px; padding-top: 4px; border-top: 1px solid var(--border);
+  font-size: 11px; line-height: 1.4; color: var(--muted);
+  word-break: break-word; white-space: pre-wrap; overflow-wrap: anywhere;
+  /* 句子该占几行就显示几行，不裁不滚 */
+  max-height: none; overflow: visible;
+}
+.panel[data-panel="ai"] details.tts-control-fold > summary.fold-summary { padding: 8px 10px; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 10px; font-weight: 600; }
 .panel-head.sub { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 12px; }
 .badge { font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 2px 8px; font-weight: 400; }
@@ -362,12 +417,7 @@ body[data-reader-mode="scroll"] #content.epub-content {
   padding-top: 0;
   padding-bottom: 0;
 }
-/* 滚动模式朗读跟句需要「末尾还能再往下滚一点」：否则最后一两句已经贴着底，
-   相对滚动无处可去，只能被硬钉在固定位置。尾部空白只在滚动模式出现，
-   按页模式的固定书页几何不受影响。 */
-body[data-reader-mode="scroll"] #content:not(.pdf-page):not(.epub-content)::after {
-  content: ""; display: block; height: 75vh; pointer-events: none;
-}
+/* 末尾抬升走滚动容器 padding-bottom（readerFollowLift），滚轮全程原生。 */
 #content.epub-content iframe { width: 100%; height: 100%; border: 0; }
 
 #empty-state {
@@ -401,10 +451,10 @@ body[data-reader-mode="scroll"] #content:not(.pdf-page):not(.epub-content)::afte
 .prebuilt-params .hint { margin-top: 0; font-size: 11px; }
 .prebuilt-params .mini-btn { align-self: flex-start; flex: none; }
 
-.ai-controls { display: flex; gap: 8px; align-items: center; }
+.ai-controls { display: flex; gap: 10px; align-items: center; }
 .play-btn { flex: 1; color: var(--accent); border-color: var(--accent); }
 .ctrl-btn { padding: 7px 9px; font-size: 12px; }
-.ai-step-row { display: flex; gap: 8px; margin-top: 6px; }
+.ai-step-row { display: flex; gap: 10px; margin-top: 10px; }
 .ai-step-row .ctrl-btn { flex: 1; padding: 8px 6px; white-space: nowrap; }
 .ai-step-row .ctrl-btn:disabled { opacity: .45; cursor: default; }
 /* 点哪个按钮哪个亮：播放/暂停/停止当前状态用实心强调色标出 */
@@ -416,11 +466,13 @@ body[data-reader-mode="scroll"] #content:not(.pdf-page):not(.epub-content)::afte
 /* Windows 窗口贴合按钮：默认隐藏，仅 WebView2 壳里由 JS 加 win-visible 显示 */
 .win-only { display: none !important; }
 .win-only.win-visible { display: inline-flex !important; }
+/* 说明文字是块级段落，不能跟按钮一样 inline-flex，否则整段挤成一行 */
+.hint.win-only.win-visible { display: block !important; }
 /* 桌面播放加速：标题 + 数值 + 滑块打包成一张小卡片，视觉上是一个整体 */
 .speed-control {
   display: flex; flex-direction: column; gap: 8px;
   background: var(--panel-2); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 10px; margin-top: 8px;
+  border-radius: 8px; padding: 8px 10px; margin-top: 10px;
 }
 .speed-control-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .speed-control input[type="range"] { width: 100%; accent-color: var(--accent); }

@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>服务管理器</title>
+<style>
+  :root {
+    --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    --fs-ui: 13px;
+  }
+  body[data-theme="dark"] {
+    --bg:#14161a; --panel:#1e2127; --panel-2:#262a31; --text:#ffffff; --muted:#b9c0cb;
+    --border:#343a44; --accent:#6ea8ff; --accent-soft:rgba(110,168,255,.22);
+    --danger:#ff7b72; --success:#51cf66; --warning:#ffd43b;
+  }
+  body[data-theme="light"] {
+    --bg:#ffffff; --panel:#f5f6f8; --panel-2:#eceef2; --text:#22262c; --muted:#6d7480;
+    --border:#d8dce3; --accent:#2563eb; --accent-soft:rgba(37,99,235,.16);
+    --danger:#d3403a; --success:#2b8a3e; --warning:#b8860b;
+  }
+  body[data-theme="sepia"] {
+    --bg:#f4ecd8; --panel:#eaddc0; --panel-2:#e3d3b0; --text:#4a3f2f; --muted:#8a7a60;
+    --border:#d6c39c; --accent:#9a6b2f; --accent-soft:rgba(154,107,47,.2);
+    --danger:#b4473f; --success:#6b7f3a; --warning:#9a6b2f;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text); font-family: var(--font-family);
+    font-size: var(--fs-ui); line-height: 1.5; padding: 16px 18px 24px;
+  }
+  ::-webkit-scrollbar { width:0; height:0; display:none; }
+  * { scrollbar-width: none; }
+  h1 { font-size: 16px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;
+  }
+  .card h2 { font-size: 13px; margin: 0 0 12px; font-weight: 600; display:flex; align-items:center; gap:8px; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); }
+  .row:first-of-type { border-top: 0; }
+  .row .name { flex: 0 0 120px; color: var(--muted); }
+  .row .val { flex: 1; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+  .dot.up { background: var(--success); }
+  .dot.down { background: var(--muted); opacity: .5; }
+  .pill {
+    display:inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px;
+    background: var(--panel-2); color: var(--muted);
+  }
+  .pill.up { background: var(--accent-soft); color: var(--accent); }
+  .job { padding: 10px 0; border-top: 1px solid var(--border); }
+  .job:first-of-type { border-top: 0; }
+  .job-head { display: flex; align-items: center; gap: 8px; }
+  .job-title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .state { font-size: 11px; padding: 1px 8px; border-radius: 10px; background:var(--panel-2); color:var(--muted); }
+  .state.running { background: var(--accent-soft); color: var(--accent); }
+  .state.cancelling, .state.queued { background: rgba(255,212,59,.18); color: var(--warning); }
+  .state.done { background: rgba(81,207,102,.18); color: var(--success); }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+    font-family: inherit;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.danger { color: var(--danger); }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .progress { height: 5px; border-radius: 3px; background: var(--panel-2); margin-top: 8px; overflow: hidden; }
+  .progress > i { display: block; height: 100%; background: var(--accent); width: 0; }
+  .job-meta { color: var(--muted); font-size: 11px; margin-top: 5px; display:flex; gap:14px; }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  .warn { color: var(--warning); }
+  .head-row { display:flex; align-items:center; justify-content:space-between; margin-bottom: 2px; }
+  .head-row h2 { margin-bottom: 0; }
+  .head-actions { display:flex; align-items:center; gap:10px; }
+  .refreshed { color: var(--muted); font-size: 11px; }
+  .queue-title { color: var(--muted); font-size: 12px; margin: 12px 0 6px; }
+  .qitem { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; border-top: 1px solid var(--border); }
+  .qitem:first-child { border-top: 0; }
+  .qtag { flex: 0 0 52px; font-size: 11px; color: var(--muted); padding-top: 1px; }
+  .qtext { flex: 1; word-break: break-word; }
+  .qitem.cur .qtag { color: var(--accent); font-weight: 600; }
+  .qitem.cur .qtext { color: var(--accent); }
+  .qitem.next .qtext { color: var(--muted); }
+</style>
+</head>
+<body>
+  <h1>服务管理器</h1>
+  <div class="sub">只读查看本机服务与预合成任务，可取消正在进行的合成任务。</div>
+
+  <div class="card">
+    <div class="head-row"><h2>本机服务</h2><span class="head-actions"><button class="btn danger" id="btn-free-vram" title="停掉空闲的 GPT 音色进程，回收数 GB 显存；下次朗读会自动重新加载">释放显存</button><span class="refreshed" id="updated">—</span></span></div>
+    <div class="row"><span class="name">主服务 8765</span><span class="val" id="s-main">查询中…</span></div>
+    <div class="row"><span class="name">语音服务 8766</span><span class="val" id="s-tts">查询中…</span></div>
+    <div class="row"><span class="name">GPT 音色端口</span><span class="val" id="s-gpt">查询中…</span></div>
+    <div class="row"><span class="name">当前模型</span><span class="val" id="s-model">—</span></div>
+    <div class="row"><span class="name">采样率 / 说话人</span><span class="val" id="s-rate">—</span></div>
+    <div class="row"><span class="name">引擎状态</span><span class="val" id="s-engine">—</span></div>
+  </div>
+
+  <div class="card">
+    <div class="head-row"><h2>实时朗读</h2></div>
+    <div class="row"><span class="name">当前状态</span><span class="val" id="live-state">查询中…</span></div>
+    <div class="row"><span class="name">音色 / 耗时</span><span class="val" id="live-meta">—</span></div>
+    <div class="row"><span class="name">本次已合成</span><span class="val" id="live-total">—</span></div>
+    <div class="queue-title">合成队列 <span id="queue-count" class="pill">—</span></div>
+    <div id="live-queue"><div class="empty">暂无朗读队列</div></div>
+  </div>
+
+  <div class="card">
+    <div class="head-row"><h2>预合成任务</h2><button class="btn" id="btn-refresh">刷新</button></div>
+    <div id="jobs"><div class="empty">查询中…</div></div>
+  </div>
+
+<script>
+(function () {
+  // 跟随阅读器主题：优先 localStorage 里的设置，默认暗色。
+  try {
+    var raw = localStorage.getItem('reader.settings') || localStorage.getItem('settings') || '';
+    var obj = raw ? JSON.parse(raw) : {};
+    var theme = (obj && (obj.theme || (obj.settings && obj.settings.theme))) || 'dark';
+    if (['dark', 'light', 'sepia'].indexOf(theme) < 0) theme = 'dark';
+    document.body.dataset.theme = theme;
+  } catch (e) { document.body.dataset.theme = 'dark'; }
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function statusHtml(up, detail) {
+    var cls = up ? 'up' : 'down';
+    var txt = up ? '运行中' : '未运行';
+    return '<span class="dot ' + cls + '"></span> <span class="pill ' + (up ? 'up' : '') + '">' + txt + '</span>' +
+      (detail ? ' <span style="color:var(--muted)">' + detail + '</span>' : '');
+  }
+
+  function renderServices(d) {
+    if (!d || !d.services) {
+      $('s-main').innerHTML = statusHtml(false, '无法连接 8765');
+      $('s-tts').innerHTML = statusHtml(false);
+      $('s-gpt').innerHTML = statusHtml(false);
+      return;
+    }
+    var sv = d.services;
+    $('s-main').innerHTML = statusHtml(!!(sv.main && sv.main.up), sv.main && sv.main.address ? '局域网 ' + sv.main.address : '');
+    $('s-tts').innerHTML = statusHtml(!!(sv.tts && sv.tts.up));
+    var g = (sv.gpt && sv.gpt.ports) || {};
+    var ports = [{ p: '9880', label: '零样本池', on: g['9880'] }, { p: '9881', label: '零样本池', on: g['9881'] },
+      { p: '9882', label: '零样本池', on: g['9882'] }, { p: '9883', label: '诗歌剧v4', on: g['9883'] }];
+    var alive = ports.filter(function (x) { return x.on; });
+    $('s-gpt').innerHTML = statusHtml(alive.length > 0,
+      alive.length ? alive.map(function (x) { return x.p + '(' + x.label + ')'; }).join('、') : '按需加载中');
+
+    var e = d.engine || {};
+    $('s-model').textContent = e.model || '—';
+    $('s-rate').textContent = (e.sampleRate ? e.sampleRate + ' Hz' : '—') +
+      (e.speakers ? ' / ' + e.speakers + ' 说话人' : '');
+    var eng = [];
+    if (e.gptLoading) eng.push('<span class="warn">引擎加载中…</span>');
+    else if (e.gptReady || e.gptV4Ready) eng.push('就绪');
+    else eng.push('空闲（按需加载）');
+    $('s-engine').innerHTML = eng.join(' ');
+  }
+
+  function renderLive(l) {
+    if (!l || !l.ok) {
+      $('live-state').innerHTML = '<span class="pill">语音服务未运行</span>';
+      $('live-meta').textContent = '—';
+      $('live-total').textContent = '—';
+      $('queue-count').textContent = '—';
+      $('live-queue').innerHTML = '<div class="empty">暂无朗读队列</div>';
+      return;
+    }
+    if (l.state === 'synthesizing') {
+      $('live-state').innerHTML = '<span class="pill up">● 正在实时合成</span>';
+      $('live-meta').textContent = (l.voice || '—') + (l.startedAt ? ' · 已用 ' + Math.max(0, Math.round((Date.now() / 1000 - l.startedAt))) + ' 秒' : '');
+    } else {
+      var ago = l.doneSince ? Math.round((Date.now() / 1000 - l.doneSince)) : -1;
+      var tail = ago >= 0 ? '（' + (ago < 60 ? ago + ' 秒前' : Math.round(ago / 60) + ' 分钟前') + '）' : '';
+      if (l.error) $('live-state').innerHTML = '<span class="pill" style="color:var(--danger)">上次合成失败</span>';
+      else $('live-state').innerHTML = '<span class="pill">空闲</span> ' + tail;
+      $('live-meta').textContent = l.voice ? (l.voice + (l.lastDuration ? ' · 用时 ' + l.lastDuration + 's' : '')) : '—';
+    }
+    $('live-total').textContent = (l.totalCount || 0) + ' 句';
+
+    var q = (l.queue || []).filter(function (x) { return !!x; });
+    $('queue-count').textContent = q.length ? (q.length + ' 句') : '空';
+    if (!q.length) {
+      $('live-queue').innerHTML = '<div class="empty">暂无朗读队列</div>';
+      return;
+    }
+    var html = '';
+    q.forEach(function (text, i) {
+      var tag = i === 0 ? (l.state === 'synthesizing' ? '正在合成' : '队首') : ('接下来 ' + i);
+      var cls = i === 0 ? 'cur' : 'next';
+      html += '<div class="qitem ' + cls + '">' +
+        '<span class="qtag">' + escapeHtml(tag) + '</span>' +
+        '<span class="qtext" title="' + escapeAttr(text) + '">' + escapeHtml(text) + '</span>' +
+      '</div>';
+    });
+    $('live-queue').innerHTML = html;
+  }
+
+  var stateLabel = { running: '正在合成', queued: '排队中', cancelling: '取消中', cancelled: '已取消', done: '已完成', failed: '失败', error: '错误' };
+
+  function renderJobs(list) {
+    var box = $('jobs');
+    if (!list || !list.length) {
+      box.innerHTML = '<div class="empty">当前没有预合成任务</div>';
+      return;
+    }
+    var html = '';
+    list.forEach(function (j) {
+      var pct = j.total > 0 ? Math.min(100, Math.round(j.done * 100 / j.total)) : 0;
+      var st = stateLabel[j.state] || j.state || '—';
+      var canCancel = j.state === 'running' || j.state === 'queued';
+      var meta = [];
+      if (j.total) meta.push(j.done + ' / ' + j.total + ' 句');
+      if (j.errors) meta.push('<span class="warn">' + j.errors + ' 处错误</span>');
+      if (j.engineLoading) meta.push('<span class="warn">加载语音引擎中…</span>');
+      meta.push('音色 ' + (j.voice || '—'));
+      html += '<div class="job">' +
+        '<div class="job-head">' +
+          '<span class="job-title" title="' + escapeAttr(j.bookName || '') + '">' + escapeHtml(j.bookName || j.bookId || '未命名') + '</span>' +
+          '<span class="state ' + escapeAttr(j.state) + '">' + escapeHtml(st) + '</span>' +
+          (canCancel ? '<button class="btn danger" data-cancel="1" data-book="' + escapeAttr(j.bookId) + '" data-voice="' + escapeAttr(j.voice) + '">取消</button>' : '') +
+        '</div>' +
+        '<div class="progress"><i style="width:' + pct + '%"></i></div>' +
+        '<div class="job-meta">' + meta.map(function (m) { return '<span>' + m + '</span>'; }).join('') + '</div>' +
+      '</div>';
+    });
+    box.innerHTML = html;
+    box.querySelectorAll('[data-cancel]').forEach(function (b) {
+      b.onclick = function () { cancelJob(b.dataset.book, b.dataset.voice, b); };
+    });
+  }
+
+  function escapeHtml(s) { return String(s).replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
+  function escapeAttr(s) { return escapeHtml(s).replace(/"/g, '&quot;'); }
+
+  function cancelJob(bookId, voice, btn) {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true; btn.textContent = '取消中…';
+    fetch('http://127.0.0.1:8766/prebuilt/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bookId: bookId, voice: voice })
+    }).then(function (r) { return r.json(); })
+      .then(function () { load(); })
+      .catch(function () { btn.disabled = false; btn.textContent = '取消'; });
+  }
+
+  function load() {
+    fetch('/api/services/status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(renderServices)
+      .catch(function () { renderServices(null); });
+
+    fetch('http://127.0.0.1:8766/live/status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(renderLive)
+      .catch(function () { renderLive(null); });
+
+    fetch('http://127.0.0.1:8766/prebuilt/jobs', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { renderJobs((d && d.jobs) || []); })
+      .catch(function () { renderJobs([]); });
+
+    $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  $('btn-refresh').onclick = load;
+
+  // 释放显存：停掉空闲的 GPT 音色进程，释放数 GB 显存；下次用该音色会自动重新加载。
+  $('btn-free-vram').onclick = function () {
+    var btn = this, old = btn.textContent;
+    btn.disabled = true; btn.textContent = '释放中…';
+    fetch('http://127.0.0.1:8766/gpt/release', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: true })
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        var n = (d && d.stopped && d.stopped.length) || 0;
+        btn.textContent = n ? ('已释放 ' + n + ' 个进程') : '无需释放';
+        load();
+        setTimeout(function () { btn.disabled = false; btn.textContent = old; }, 2500);
+      })
+      .catch(function () {
+        btn.textContent = '释放失败';
+        setTimeout(function () { btn.disabled = false; btn.textContent = old; }, 2500);
+      });
+  };
+  load();
+  setInterval(load, 2000);
+})();
+</script>
+</body>
+</html>

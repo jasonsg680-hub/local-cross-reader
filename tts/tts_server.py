@@ -128,6 +128,195 @@ def _port_listening(port, timeout=0.3):
 _gpt_launch_lock = threading.Lock()
 _gpt_launch_at = {}      # port -> 上次拉起时间：并发合成线程不能各自启动一遍 launch_api
 _gpt_loading_until = {}  # port -> 预计加载完成时间，供 /health 给前端显示「正在加载语音引擎」
+_gpt_last_used = {}      # port -> 最后一次真正用到该音色的时间，供空闲回收
+_gpt_pid_owner = {}      # 由本服务拉起的 PID -> port；只回收自己起的进程，绝不误杀用户手动启动的
+
+GPT_IDLE_SECONDS = 600   # 空闲 10 分钟释放 GPT 音色进程（数 GB 显存），下次用到会自动重新拉起
+
+# 关窗后的延迟关闭：8765 文件服务随窗口立即停；8766 + GPT 等宽限期到再关。
+# 期间 8765 回来（更新重启）就取消，避免重启后重新加载模型等半天。
+CLIENT_GRACE_SECONDS = int(os.environ.get("READER_TTS_GRACE_SECONDS", "600") or 600)
+MAIN_SERVICE_PORT = int(os.environ.get("READER_MAIN_PORT", "8765") or 8765)
+_client_was_up = False       # 是否见过 8765 在线；独立启动的语音服务从未见过则一直常驻
+_client_gone_since = 0.0
+
+# 显存回收策略：决定权在服务手上，写进配置文件后与客户端是否在线无关。
+GPT_POLICY_FILE = os.path.join(HERE, "gpt_policy.json")
+_gpt_policy_lock = threading.Lock()
+GPT_AUTO_RELEASE = True  # 默认空闲自动释放；实际值由 load_gpt_policy() 从文件读入
+
+
+def load_gpt_policy():
+    """启动时从配置文件读入显存策略；文件不存在/损坏则保持默认。"""
+    global GPT_AUTO_RELEASE
+    try:
+        with open(GPT_POLICY_FILE, "r", encoding="utf-8") as f:
+            GPT_AUTO_RELEASE = bool(json.load(f).get("autoRelease", True))
+    except Exception:
+        GPT_AUTO_RELEASE = True
+    return GPT_AUTO_RELEASE
+
+
+def save_gpt_policy(auto_release):
+    """同时改内存值（回收线程读它，当场生效）和配置文件（重启后仍记得）。"""
+    global GPT_AUTO_RELEASE
+    auto_release = bool(auto_release)
+    with _gpt_policy_lock:
+        GPT_AUTO_RELEASE = auto_release
+        tmp = GPT_POLICY_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"autoRelease": auto_release}, f, ensure_ascii=False)
+            os.replace(tmp, GPT_POLICY_FILE)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    return auto_release
+
+
+def gpt_touch(port):
+    """每次真正用到某 GPT 音色时调用，刷新空闲计时。"""
+    _gpt_last_used[int(port or 9880)] = time.time()
+
+
+def _port_pids(port):
+    """查监听某端口的 PID 集合（Windows netstat；失败返回空）。"""
+    pids = set()
+    try:
+        out = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                             text=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        needle = ":%d" % int(port)
+        for line in out.splitlines():
+            if needle not in line or "LISTENING" not in line.upper():
+                continue
+            parts = line.split()
+            if parts and parts[-1].isdigit():
+                pids.add(int(parts[-1]))
+    except Exception:
+        pass
+    return pids
+
+
+def gpt_release(port=None, force=False):
+    """停掉 GPT-SoVITS 推理进程，释放显存。
+
+    只停两类：本服务亲自拉起并记录在案的 PID；或 force 时用端口反查到的 PID。
+    绝不按进程名批量杀，避免误杀用户自己开的 Python/GPT 进程。
+    返回被停掉的 PID 列表。
+    """
+    global _gpt_pid_owner
+    targets = set()
+    with _gpt_launch_lock:
+        if port is None:
+            targets.update(_gpt_pid_owner.keys())
+            ports = set(_gpt_pid_owner.values()) | set(GPT_MANBO_PORTS) | {9883}
+        else:
+            port = int(port)
+            ports = {port}
+            targets.update(p for p, pp in _gpt_pid_owner.items() if pp == port)
+        # force/管理器全释放：端口反查兜底，覆盖并非本服务拉起但确在占端口的进程
+        if force:
+            for pp in ports:
+                targets.update(_port_pids(pp))
+        if not targets:
+            return []
+        stopped = []
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for pid in list(targets):
+            try:
+                # /T 连子进程一起停：launch_api 会派生真正吃显存的 api.py
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, timeout=8, creationflags=flags)
+                stopped.append(pid)
+            except Exception:
+                pass
+            owned_port = _gpt_pid_owner.pop(pid, None)
+            if owned_port is not None:
+                _gpt_launch_at.pop(owned_port, None)
+        for pp in ports:
+            _gpt_loading_until.pop(pp, None)
+        log("已释放 GPT 进程，显存回收: PIDs=%s" % stopped)
+        return stopped
+
+
+def gpt_idle_reaper_loop():
+    """后台守护：超过 GPT_IDLE_SECONDS 没用到、且没有在跑的预合成任务时释放进程。"""
+    while True:
+        time.sleep(30)
+        try:
+            if not GPT_AUTO_RELEASE:
+                continue  # 用户明确要求音色常驻，不做任何空闲回收
+            prebuilt = getattr(Handler.app, "prebuilt", None) if getattr(Handler, "app", None) else None
+            # 有任务在跑/排队就别回收，正在用的音色被停会直接合成失败
+            if prebuilt:
+                with prebuilt.lock:
+                    busy = any(j.get("state") in ("running", "queued", "cancelling")
+                               for j in prebuilt.jobs.values())
+                if busy:
+                    continue
+            now = time.time()
+            for port in list(_gpt_last_used):
+                if now - _gpt_last_used.get(port, 0) < GPT_IDLE_SECONDS:
+                    continue
+                if not _port_listening(port):
+                    continue
+                gpt_release(port)
+        except Exception:
+            pass
+
+
+def note_client_close():
+    """关窗请求：8765 已停时进入延迟关闭；返回 True 表示已接手（不立即释放）。"""
+    global _client_was_up, _client_gone_since
+    if _port_listening(MAIN_SERVICE_PORT, timeout=0.3):
+        return False  # 8765 还在 = 管理器手动点「释放显存」，照旧立即释放
+    _client_was_up = True
+    if not _client_gone_since:
+        _client_gone_since = time.time()
+        log("主程序已关闭，%d 秒后关闭语音服务；期间重开主程序会取消" % CLIENT_GRACE_SECONDS)
+    return True
+
+
+def client_exit_watchdog_loop(server):
+    """盯 8765：关窗后等宽限期再关语音服务；期间 8765 回来（更新重启）就取消。"""
+    global _client_was_up, _client_gone_since
+    while True:
+        time.sleep(2)
+        try:
+            if _port_listening(MAIN_SERVICE_PORT, timeout=0.3):
+                _client_was_up = True
+                _client_gone_since = 0.0
+                continue
+            if not _client_was_up:
+                continue  # 独立启动的语音服务：主程序从未在线，保持常驻
+            now = time.time()
+            if not _client_gone_since:
+                _client_gone_since = now
+                log("主程序已关闭，%d 秒后关闭语音服务；期间重开主程序会取消" % CLIENT_GRACE_SECONDS)
+                continue
+            if now - _client_gone_since < CLIENT_GRACE_SECONDS:
+                continue
+            # 还有任务在跑就先别关，避免打断预合成/实时合成
+            prebuilt = getattr(Handler.app, "prebuilt", None) if getattr(Handler, "app", None) else None
+            if prebuilt:
+                with prebuilt.lock:
+                    if any(j.get("state") in ("running", "queued", "cancelling")
+                           for j in prebuilt.jobs.values()):
+                        continue
+            live = getattr(Handler.app, "live", None) if getattr(Handler, "app", None) else None
+            if live and live.get("state") in ("synthesizing", "queued"):
+                continue
+            log("宽限期到，释放 GPT 并关闭语音服务")
+            try:
+                gpt_release(force=True)
+            except Exception:
+                pass
+            server.shutdown()
+            return
+        except Exception:
+            pass
 
 
 def ensure_gpt_sovits(wait_seconds=0, port=9880):
@@ -137,6 +326,7 @@ def ensure_gpt_sovits(wait_seconds=0, port=9880):
     同一端口 60 秒内只允许拉起一次，否则并发合成线程会把显存挤爆。
     """
     port = int(port or 9880)
+    gpt_touch(port)  # 用到即刷新空闲计时，空闲回收据此判断
     if _port_listening(port):
         return True
     global _gpt_launch_at
@@ -179,13 +369,15 @@ def _launch_gpt_locked(port):
     launcher = os.path.join(pkg, "launch_api.py")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [py, "-I", launcher, "--port", str(port)], cwd=pkg, creationflags=flags,
             startupinfo=hidden_startupinfo(),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, close_fds=True,
         )
-        log("按需拉起 GPT-SoVITS 端口 %d（模型加载约需 20 秒）" % port)
+        # 记下我们亲自拉起的 supervisor PID；释放时只停这些，绝不误杀用户自启的进程。
+        _gpt_pid_owner[int(proc.pid)] = int(port)
+        log("按需拉起 GPT-SoVITS 端口 %d（模型加载约需 20 秒，supervisor PID=%d）" % (port, proc.pid))
         return True
     except Exception:
         log("按需拉起 GPT-SoVITS %d 失败:\n" % port + traceback.format_exc(), "ERR")
@@ -579,6 +771,59 @@ class PrebuiltManager:
     @staticmethod
     def text_hash(text):
         return hashlib.md5((text or "").strip().encode("utf-8")).hexdigest()
+
+    # ---- 简繁双口径命中：旧清单多是简体原文算的 hash，新提交用繁体原文，
+    # 单看一个口径会让「已合成」的句子被判成待做、排到队头重复合成。 ----
+    _simp_dict = None
+    _simp_dict_loaded = False
+
+    @classmethod
+    def _load_simp_dict(cls):
+        if cls._simp_dict_loaded:
+            return cls._simp_dict
+        cls._simp_dict_loaded = True
+        d = {}
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            # 运行版在 dist/windows/tts，源码版在 tts/，都向上找 reader/js/zhconv.js
+            for base in (here, os.path.dirname(here), os.path.dirname(os.path.dirname(here))):
+                p = os.path.join(base, "reader", "js", "zhconv.js")
+                if os.path.exists(p):
+                    with open(p, "r", encoding="utf-8") as f:
+                        m = re.search(r"const DICT = (\{.*?\});", f.read(), re.S)
+                    if m:
+                        d = json.loads(m.group(1))
+                    break
+        except Exception:
+            d = {}
+        cls._simp_dict = d
+        return d
+
+    @classmethod
+    def to_simplified(cls, text):
+        d = cls._load_simp_dict()
+        if not d:
+            return str(text or "")
+        s = str(text or "")
+        out, i = [], 0
+        while i < len(s):
+            matched = False
+            for L in range(min(6, len(s) - i), 0, -1):
+                v = d.get(s[i:i + L])
+                if v:
+                    out.append(v); i += L; matched = True; break
+            if not matched:
+                out.append(s[i]); i += 1
+        return "".join(out)
+
+    @classmethod
+    def text_hashes(cls, text):
+        """返回文本的原文 hash + 简体 hash 两个口径（去重）。"""
+        out = [cls.text_hash(text)]
+        hs = cls.text_hash(cls.to_simplified(text))
+        if hs not in out:
+            out.append(hs)
+        return out
 
     def book_dir(self, book_id, voice):
         key = hashlib.md5(("%s|%s" % (book_id or "", voice or "")).encode("utf-8")).hexdigest()[:16]
@@ -1125,7 +1370,10 @@ class PrebuiltManager:
             else:
                 merged = self.merged_manifest(book_id, voice)
                 done_hashes = set((merged.get("entries") or {}).keys())
-            reused = sum(1 for t in texts if self.text_hash(t) in done_hashes)
+            # 简繁双口径：旧清单的 key 可能是简体 hash，新提交是繁体原文，
+            # 单口径会漏判，导致已合成的句子被排到队头重复做。
+            reused = sum(1 for t in texts
+                         if any(h in done_hashes for h in self.text_hashes(t)))
         except Exception:
             reused = 0
         pending = max(0, len(texts) - reused)
@@ -1155,7 +1403,8 @@ class PrebuiltManager:
                 added_items = []
                 for i, text in enumerate(texts):
                     h = self.text_hash(text)
-                    if h in enq or h in done_hashes:
+                    hashes = self.text_hashes(text)
+                    if any(x in enq for x in hashes) or any(x in done_hashes for x in hashes):
                         continue
                     enq.add(h)
                     added_hashes.append(h)
@@ -1271,6 +1520,16 @@ class PrebuiltManager:
         # 朗读端本来就按 hash 跨音色命中，因此跳过是安全的。
         todo = []
         reused = 0
+        # 简繁双口径：一句的原文 hash 与简体 hash 都算「同一句」，
+        # 旧清单(简体)与新提交(繁体)能互相命中，已合成的句子不再被当成待做
+        # 排到队头——这正是「补做先做真正缺的」的前提。
+        def audio_exists_for(hs):
+            """只查当前音色目录里是否已有真实音频（覆盖/补做都据此跳过）。"""
+            for hh in hs:
+                old = self._entry_file_path(d, entries.get(hh) or {}, hh)
+                if hh in entries and old and os.path.getsize(old) > 1000:
+                    return hh
+            return None
         for i, text in enumerate(texts):
             h = self.text_hash(text)
             ch, cht = chapter_of[i] if i < len(chapter_of) else (None, "")
@@ -1278,13 +1537,12 @@ class PrebuiltManager:
                 cht or (("第%02d章" % (ch + 1)) if ch is not None else ""), "未分章节"
             )
             rel = os.path.join(chapter_name, "第%04d句_%s.mp3" % (i + 1, h)).replace("\\", "/")
-            old = self._entry_file_path(d, entries.get(h) or {}, h)
-            old_ok = h in entries and old and os.path.getsize(old) > 1000
-            if old_ok:
+            hit = audio_exists_for(self.text_hashes(text))
+            if hit:
                 # 当前音色自己已有真实音频：补做/覆盖都跳过。
                 # 旧清单可能没有章节字段，命中缓存时顺便补上；旧文件不强行搬家，
                 # 继续用清单里的 file 读取，下次全量重合成才会换成新目录名。
-                e = entries[h]
+                e = entries.get(hit) or {}
                 if ch is not None and e.get("chapter") is None:
                     e["chapter"] = ch
                 if cht and not e.get("chapterTitle"):
@@ -1293,9 +1551,9 @@ class PrebuiltManager:
                     e["order"] = i + 1
                 reused += 1
                 continue
-            # 当前音色没有，但其它音色已合成过这一句：只在补做模式跨音色复用。
-            # 覆盖模式必须用当前音色重做这句，绝不拿别的音色的音频顶替。
-            if not force and self.find_audio_by_hash(h):
+            # 覆盖模式不允许跨音色复用（上面 audio_exists_for 只查当前音色目录，
+            # 这里的全局 find_audio_by_hash 只在补做模式生效）。
+            if not force and any(self.find_audio_by_hash(hh) for hh in self.text_hashes(text)):
                 reused += 1
                 continue
             todo.append((i, text, h, ch, cht, rel))
@@ -1779,6 +2037,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/gpt/policy":
+            self._json({"ok": True, "autoRelease": GPT_AUTO_RELEASE})
+            return
         if path == "/prebuilt/cancel":
             # 页面卸载时 sendBeacon/图片请求可能用 GET，支持同样的取消语义
             qs = parse_qs(urlparse(self.path).query)
@@ -1962,6 +2223,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0"))
+        if path == "/gpt/policy":
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            except Exception:
+                payload = {}
+            auto = save_gpt_policy(payload.get("autoRelease", True))
+            self._json({"ok": True, "autoRelease": auto})
+            return
+        if path == "/gpt/release":
+            # 释放 GPT 音色进程回收显存。管理器「释放显存」按钮、主程序关窗都调这里。
+            # port 省略=全释放；force=true=连端口反查到的进程一起停（覆盖历史遗留进程）。
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            except Exception:
+                payload = {}
+            port = payload.get("port")
+            force = bool(payload.get("force", True))
+            # 主程序关窗走这条（8765 已停）：延后到宽限期再关，重启不用重新加载模型。
+            # 管理器手动点「释放显存」时 8765 仍在线，仍然立即释放。
+            if force and note_client_close():
+                self._json({"ok": True, "stopped": [], "deferred": True})
+                return
+            stopped = gpt_release(port, force=force)
+            self._json({"ok": True, "stopped": stopped})
+            return
         if path == "/prebuilt/start":
             try:
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -2044,6 +2330,7 @@ def main():
     args = parser.parse_args()
 
     cache_dir = os.path.join(HERE, "cache")
+    load_gpt_policy()  # 显存策略从配置文件读入，与客户端是否在线无关
     log("服务启动中 python=%s 模型=%s 端口=%d" % (sys.executable, args.model, args.port))
     if not os.path.exists(os.path.join(args.model, "model.onnx")):
         log("模型文件不存在: " + os.path.join(args.model, "model.onnx"), "ERR")
@@ -2066,6 +2353,9 @@ def main():
     # 不再开机预热 GPT-SoVITS：v2/v4 各占数 GB 显存，不用就别加载。
     # 第一次真正使用 GPT 音色时由 _synth_gpt -> ensure_gpt_sovits 按需拉起，
     # 前端同时显示「正在加载语音引擎…」。Kokoro 也只在用到时加载。
+    # 空闲回收守护线程：10 分钟没用到且没有在跑的预合成任务就释放 GPT 进程。
+    threading.Thread(target=gpt_idle_reaper_loop, daemon=True).start()
+    threading.Thread(target=client_exit_watchdog_loop, args=(server,), daemon=True).start()
     server.serve_forever()
 
 
