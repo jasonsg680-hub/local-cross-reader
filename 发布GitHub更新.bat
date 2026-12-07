@@ -11,7 +11,7 @@ set "PY=%~dp0runtime_portable\Python\python.exe"
 if not exist "%PY%" set "PY=python"
 
 echo [1/2] 先构建最新 APK...
-call "一键导出APK.bat"
+call "手动导出APK.bat" --no-pause
 if errorlevel 1 (
   echo APK build failed.
   pause

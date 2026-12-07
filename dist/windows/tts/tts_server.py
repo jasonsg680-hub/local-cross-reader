@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-本地 AI 自然语音服务（基于 sherpa-onnx / Kokoro 多语言神经语音）
+本地 AI 自然语音服务（基于 GPT-SoVITS 角色音色）
 - 完全离线运行，不访问外网
 - GET  /health          健康检查
+- GET  /live/status     实时朗读合成看板（队列/当前句/请求状态），供前端看门狗与管理器
+- POST /live/queue      前端上报朗读队列快照 {queue:[text...]}
+- GET  /prebuilt/jobs   预合成任务列表，供「服务管理界面」
 - GET  /voices          音色列表
 - GET  /prebuilt/config 电脑预合成参数（音色/模型、采样率、并行路数、语速范围），供手机远程选择
 - POST /tts             合成语音，JSON {text, voice, rate, pitch}
@@ -21,16 +24,17 @@
 
 import argparse
 import base64
+import concurrent.futures
 import hashlib
 import itertools
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -39,12 +43,10 @@ import urllib.request
 import urllib.error
 from urllib.parse import urlparse, unquote, parse_qs
 
-import numpy as np
 import soundfile as sf
 import sherpa_onnx
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_MODEL = os.path.join(HERE, "models", "kokoro-multi-lang-v1_0")
 LOG_FILE = os.path.join(HERE, "server.log")
 
 # 手机端「一键更新」用的 APK 路径。运行中的脚本位于 dist/windows/tts/，
@@ -187,7 +189,8 @@ def _port_pids(port):
     pids = set()
     try:
         out = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
-                             text=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                             text=True, errors="ignore", timeout=5,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         needle = ":%d" % int(port)
         for line in out.splitlines():
             if needle not in line or "LISTENING" not in line.upper():
@@ -212,7 +215,7 @@ def gpt_release(port=None, force=False):
     with _gpt_launch_lock:
         if port is None:
             targets.update(_gpt_pid_owner.keys())
-            ports = set(_gpt_pid_owner.values()) | set(GPT_MANBO_PORTS) | {9883}
+            ports = set(_gpt_pid_owner.values()) | set(GPT_MANBO_PORTS) | set(V4_PORTS)
         else:
             port = int(port)
             ports = {port}
@@ -240,6 +243,53 @@ def gpt_release(port=None, force=False):
             _gpt_loading_until.pop(pp, None)
         log("已释放 GPT 进程，显存回收: PIDs=%s" % stopped)
         return stopped
+
+
+V4_MAX_RESIDENT = 4    # v2pp 微调模型实测约 4G/套，24G 卡的兜底驻留上限；实际由空闲显存决定
+V4_NEED_MB = 5500      # 再装一套 v2pp 所需最低空闲显存（实测权重约 4G，留余量）
+_gpt_trim_lock = threading.Lock()  # 并发合成线程可能同时切音色，淘汰决策要串行
+
+
+def _gpu_free_mb():
+    """当前显卡空闲显存 MB；读不到返回 -1，此时退回按数量策略。"""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=5)
+        return int(out.decode("utf-8", "ignore").strip().splitlines()[0].strip())
+    except Exception:
+        return -1
+
+
+def _trim_v4_for(target_port):
+    """给目标微调端口腾位置：显存够就保留其它音色，只有真装不下才淘汰最久未用的。
+
+    判据只看真实空闲显存，不再用「驻留套数 >= N」这种与显存无关的条件——
+    v2pp 微调实测约 4G/套，旧代码却在还剩 14G 空闲时就因为已驻留 2 套强行
+    淘汰一套，导致切回偶尔用的音色（如喵梦）总要多等 20~90 秒重新加载。
+    """
+    if target_port not in V4_PORTS or _port_listening(target_port):
+        return  # 非微调音色，或目标已就绪：什么都不用释放
+    with _gpt_trim_lock:
+        if _port_listening(target_port):
+            return  # 等锁期间已被别的线程拉起
+        others = [p for p in V4_PORTS if p != target_port and _port_listening(p)]
+        free = _gpu_free_mb()
+        while others:
+            need_evict = False
+            if free >= 0 and free < V4_NEED_MB:
+                need_evict = True  # 真实空闲装不下目标音色
+            elif free < 0 and len(others) >= V4_MAX_RESIDENT:
+                need_evict = True  # 探测不到显存时按套数兜底，避免无限驻留
+            if not need_evict:
+                break
+            victim = min(others, key=lambda p: _gpt_last_used.get(p, 0))
+            log("微调音色 %d 需要显存，释放最久未用的端口 %d（当前空闲 %d MB）" %
+                (target_port, victim, free), "INFO")
+            gpt_release(port=victim, force=True)
+            others.remove(victim)
+            if free >= 0:
+                free += 4000  # 一套约 4G，粗估避免循环里反复查 nvidia-smi
 
 
 def gpt_idle_reaper_loop():
@@ -335,7 +385,7 @@ def ensure_gpt_sovits(wait_seconds=0, port=9880):
         now = time.time()
         if now - _gpt_launch_at.get(port, 0) >= 60:
             _gpt_launch_at[port] = now
-            _gpt_loading_until[port] = now + 120
+            _gpt_loading_until[port] = now + 180
             _launch_gpt_locked(port)
     if wait_seconds > 0:
         deadline = time.time() + wait_seconds
@@ -408,17 +458,6 @@ def log(msg, level="INFO"):
     except Exception:
         pass
 
-# Kokoro 多语言常见音色顺序（sherpa-onnx 的 sid 与此一致）
-VOICE_NAMES = [
-    "af_heart", "af_alloy", "af_aoede", "af_bella", "af_jessica",
-    "af_kore", "af_nicole", "af_nova", "af_river", "af_sarah",
-    "af_sky", "am_adam", "am_michael", "bf_emma", "bf_isabella",
-    "bm_george", "bm_lewis", "af_heart_2", "zh_female", "zh_female_2",
-    "zh_female_3", "zh_female_4", "zh_female_5", "zh_male", "zh_male_2",
-]
-
-# 只保留用户圈定的 GPT 音色；Kokoro 51-53 与其他普通话音色全部下架
-KEEP_SIDS = []
 # GPT-SoVITS 由 launch_api.py 按显存拉起多个独立进程：单进程内自回归推理被
 # Python GIL 串行化，6 路请求也吃不满 GPU；轮询分发到不同进程才能真正并行。
 _custom_gpt_url = os.environ.get("READER_GPT_SOVITS_URL", "").rstrip("/")
@@ -435,11 +474,12 @@ _gpt_rr = itertools.count()
 # 每个音色 = id, 显示名, 参考音频, 参考文本, 参考语言
 # 参考音频素材来源：赛马娘日语(诗歌剧/米浴)、唐语歌中文(开源)、大肥鱼中文(魔搭 3 万下载)、
 #                  AISHELL-3 开源中文普通话(男声/女声，5 万下载)。
-# 当前 5 个 GPT 音色：大肥鱼甜美女声 / 曼波中文口播 / B 站云希风解说男声 / 巫师财经解说男声 / 诗歌剧。
+# 当前 8 个 GPT 音色：大肥鱼 / 曼波 / 云希 / 巫师财经 / 诗歌剧 / 高松灯 / 千早爱音 / 丰川祥子（白祥）。
 # 云希风为「本地近似版」：只用开源参考音频克隆相近声线，不冒充微软/剪映官方原声。
 # 依据：公开中文配音教程与 B 站/YouTube 配音插件说明都反复提到云希是解说类视频常见男声。
 # 巫师财经音色来自用户提供的同名参考音频与配套文本，本地零样本克隆，不联网。
-# 诗歌剧是用户提供的 v4 LoRA 微调模型（不是零样本克隆），权重头 04，须走独立的 9883 v4 进程。
+# 诗歌剧 / 高松灯 / 千早爱音是 v4 LoRA 微调模型（权重头 04），各走独立端口；
+# 丰川祥子（白祥）、三角初华是用户提供的 v2ProPlus 微调模型（权重头 06），各走独立 9886 / 9887 端口。
 # 元组第 6 项为专属推理端口：None=轮询 v2 进程；整数=固定路由到该端口。
 GPT_VOICES = [
     # id, 显示名, 参考音频(相对整合包根目录), 参考文本, 参考语言, 专属端口
@@ -448,31 +488,128 @@ GPT_VOICES = [
     ("gpt_bili_yunxi",    "B站·云希风解说男声",   "refs/cn_male_steady.wav",  "安徽六岁女童被伤案告破女童母亲及同居男子被拘", "zh", None),
     ("gpt_wushi",         "巫师财经·解说男声",   "refs/cn_wushi.wav",        "很多脏事儿，在东南亚，执法者是会亲自下场参与这门生意的，这为后面他的布局买下了伏笔。", "zh", None),
     ("gpt_shijuju",       "诗歌剧·v4微调模型",   "refs/cn_shijuju.wav",      "有些人见了面也不知该说些什么。", "zh", 9883),
+    ("gpt_xiangzi",       "丰川祥子（白祥）·v2ProPlus", "refs/cn_xiangzi.wav", "あなたと空を見上げるのは、いつも夏でしたわね。", "ja", 9886),
+    ("gpt_uhika",         "三角初华·v2ProPlus", "refs/cn_uhika.wav", "ういかは、ひとりで食べるには少し多めのお菓子をつかんで。", "ja", 9887),
+    ("gpt_ano_v2pp", "千早爱音·v2pp微调", "refs/gpt_ano_v2pp/ref_01.wav", "だから朝の時間を大切にして、１日をもっと充実させるんだ！どう、いいと思わない？", "ja", 9889),
+    ("gpt_kuro_xiangzi", "丰川祥子（黑祥）·v2pp微调", "refs/gpt_kuro_xiangzi/ref_01.wav", "今後は発言にプロとしての自覚をお持ちになって", "ja", 9894),
+    ("gpt_mortis", "墨提斯·v2pp微调", "refs/gpt_mortis/ref_01.wav", "なんで？解散なんて話になってなかったじゃない、どうしてそうなるの？", "ja", 9899),
+    ("gpt_mutsumi", "若叶睦·v2pp微调", "refs/gpt_mutsumi/ref_01.wav", "そよたちのライブの日なら会えると思う", "ja", 9895),
+    ("gpt_nina", "井芹仁菜·v2pp微调", "refs/gpt_nina/ref_01.wav", "ただし、お酒を控えること、次のライブまでビールは1日1本までとします", "ja", 9893),
+    ("gpt_nyamu_angry", "喵梦（哈气）·v2pp微调", "refs/gpt_nyamu_angry/ref_01.wav", "みんなあべむじかのライブを楽しみに一生懸命働いたり、お小遣いためて来てくれてんのに、裏切る気？", "ja", 9898),
+    ("gpt_nyamu_cute", "喵梦（乖猫）·v2pp微调", "refs/gpt_nyamu_cute/ref_01.wav", "そんなおびえないでよ。あたし、ムーコと仲良くなりたいんだ", "ja", 9897),
+    ("gpt_ran", "要乐奈·v2pp微调", "refs/gpt_ran/ref_01.wav", "りっきーも、わたしも。欲しいもの、一緒だから", "ja", 9890),
+    ("gpt_soyo", "长崎素世·v2pp微调", "refs/gpt_soyo/ref_01.wav", "なんていうか、いつもむき出しでしょう？祥ちゃんは、燈ちゃんの叫びだって言ってたけど……", "ja", 9892),
+    ("gpt_soyo_clip", "长崎素世（夹）·v2pp微调", "refs/gpt_soyo_clip/ref_01.wav", "えっと……部屋、間違えてない？この時間は私たちが予約してたと思うんだけど……", "ja", 9891),
+    ("gpt_tomori_v2pp", "高松灯·v2pp微调", "refs/gpt_tomori_v2pp/ref_01.wav", "今日は……楽奈ちゃんが、来てくれました。……それから、そよちゃんとお喋り、しました", "ja", 9888),
+    ("gpt_umiri", "八幡海铃·v2pp微调", "refs/gpt_umiri/ref_01.wav", "世界観という意味では、若葉さんが独自のアプローチでの表現に、成功しているのではないでしょうか", "ja", 9896),
+    ("gpt_rupa", "Rupa·V2.5微调", "refs/gpt_rupa/ref_01.wav", "このメロディーラインはともちゃんのいいところだと思うから", "ja", 9900),
+    ("gpt_tomo", "海老冢智·V2.5微调", "refs/gpt_tomo/ref_01.wav", "ボカロでメロディ作ると無駄に歌が難しくなるのよね。", "ja", 9901),
+    ("gpt_mmk", "河源沐桃香·V2微调", "refs/gpt_mmk/ref_01.wav", "今のダイダスはまがい者です。私たちこそが正しいから応援してくださいって。", "ja", 9902),
+    ("gpt_486", "安和昴(486)·V2.5微调", "refs/gpt_486/ref_01.wav", "私はキムチ豚丼にキムチセットを追加してキムチを上乗せ", "ja", 9903),
+    ("gpt_hina", "日奈·微调(句号断句)", "refs/gpt_hina/ref_01.wav", "久しぶり。別にそこまで有名じゃないよ。", "ja", 9904),
 ]
 GPT_VOICE_MAP = {v[0]: v for v in GPT_VOICES}
+
+
+_gpt_port_scan = {"at": 0.0, "set": set(), "lock": threading.Lock()}
+
+
+def _gpt_listening_set(ttl=0.8):
+    """并发扫描全部 GPT 端口，返回在监听的集合。
+
+    本机逐个 socket 探测固定耗 ~0.3s，串行扫 17 个端口要 5 秒，
+    会把 /health 拖到超时、8765 聚合接口误判成「引擎空闲」。并发扫一次只要 0.3s，
+    并缓存 0.8s 避免管理器 2s 轮询反复扫。只读，不触发任何加载。
+    """
+    now = time.time()
+    with _gpt_port_scan["lock"]:
+        if now - _gpt_port_scan["at"] <= ttl:
+            return set(_gpt_port_scan["set"])
+        ports = tuple(dict.fromkeys(list(GPT_MANBO_PORTS) +
+                                    [v[5] for v in GPT_VOICES if len(v) > 5 and v[5]]))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(24, len(ports) or 1)) as ex:
+            found = ex.map(lambda p: (p, _port_listening(p, timeout=0.25)), ports)
+            listening = {p for p, ok in found if ok}
+        _gpt_port_scan["at"] = time.time()
+        _gpt_port_scan["set"] = listening
+        return set(listening)
+
+
+def _gpt_voice_ready_map(listening=None):
+    """按音色给出模型是否已就绪（专属端口在监听）。只读，不触发加载。"""
+    if listening is None:
+        listening = _gpt_listening_set()
+    return {vid: int(cfg[5]) in listening
+            for vid, cfg in GPT_VOICE_MAP.items() if len(cfg) > 5 and cfg[5]}
+
+
+def _gpt_health_state():
+    """/health 与 /prebuilt/config 共用的 GPT 状态，一次扫描算齐。"""
+    listening = _gpt_listening_set()
+    ports = tuple(dict.fromkeys(list(GPT_MANBO_PORTS) +
+                                [v[5] for v in GPT_VOICES if len(v) > 5 and v[5]]))
+    return {
+        "gptReady": any(p in listening for p in GPT_MANBO_PORTS),
+        "gptV4Ready": any(v[5] in listening for v in GPT_VOICES if len(v) > 5 and v[5]),
+        "gptVoiceReady": _gpt_voice_ready_map(listening),
+        "gptPortsReady": {str(p): p in listening for p in ports},
+        "gptVoicePorts": {vid: int(cfg[5]) for vid, cfg in GPT_VOICE_MAP.items()
+                          if len(cfg) > 5 and cfg[5]},
+        "gptVoiceNames": {vid: cfg[1] for vid, cfg in GPT_VOICE_MAP.items()
+                          if len(cfg) > 1},
+        "gptLoading": gpt_loading(),
+    }
+# 全部 v4 专属端口：物理显存一次只装得下 1 套（约 9G），换音色时互斥释放。
+V4_PORTS = tuple(sorted({v[5] for v in GPT_VOICES if len(v) > 5 and v[5]}))
+def gpt_port_for_voice(voice):
+    cfg = GPT_VOICE_MAP.get(str(voice))
+    if cfg and len(cfg) > 5 and cfg[5]:
+        return int(cfg[5])
+    return GPT_MANBO_PORTS[0] if GPT_MANBO_PORTS else 9880
 GPT_MANBO_ID = "gpt_cn_manbo"
 
 
-def build_tts(model_dir):
-    lexicon = os.path.join(model_dir, "lexicon-us-en.txt") + "," + os.path.join(model_dir, "lexicon-zh.txt")
-    if not os.path.exists(lexicon.split(",")[0]):
-        lexicon = os.path.join(model_dir, "lexicon-en-us.txt") + "," + os.path.join(model_dir, "lexicon-zh.txt")
-    cfg = sherpa_onnx.OfflineTtsConfig(
-        model=sherpa_onnx.OfflineTtsModelConfig(
-            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
-                model=os.path.join(model_dir, "model.onnx"),
-                voices=os.path.join(model_dir, "voices.bin"),
-                tokens=os.path.join(model_dir, "tokens.txt"),
-                lexicon=lexicon,
-            ),
-            num_threads=2,
-            provider="cpu",
-        ),
-        max_num_sentences=1,
-    )
-    if not cfg.validate():
-        raise RuntimeError("模型配置校验失败，请检查模型目录: " + model_dir)
-    return sherpa_onnx.OfflineTts(cfg)
+def _gpt_ref_pool(voice_id):
+    """从整合包 refs/voices/<音色id>/manifest.json 取参考音频候选。
+    每条候选自带 prompt/lang，必须与对应 wav 成套使用，否则会串音。
+    返回 [(wav绝对路径, prompt, lang), ...]；清单缺失/损坏时返回空列表由调用方回退旧配置。
+    """
+    pkg = _find_gpt_package()
+    if not pkg:
+        return []
+    folder = os.path.join(pkg, "refs", "voices", str(voice_id))
+    mpath = os.path.join(folder, "manifest.json")
+    if not os.path.exists(mpath):
+        return []
+    try:
+        with open(mpath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pool = []
+        for item in data.get("refs", []):
+            fname = str(item.get("file") or "").strip()
+            if not fname or os.path.basename(fname) != fname:
+                continue
+            wav = os.path.join(folder, fname)
+            if not os.path.exists(wav):
+                continue
+            prompt = str(item.get("prompt") or "").strip()
+            lang = str(item.get("lang") or "zh").strip() or "zh"
+            if not prompt:
+                continue
+            pool.append((wav, prompt, lang))
+        return pool
+    except Exception as e:
+        log("读取音色 %s 参考音频清单失败: %s" % (voice_id, e), "WARN")
+        return []
+
+
+def pick_gpt_ref(voice_cfg):
+    """给一次合成挑参考音频：清单里多条时随机一条，只有一条时就是它（与旧行为一致）。
+    返回 (ref路径, prompt, lang)。清单没有可用条目时回退到 GPT_VOICES 内置的那一条。
+    """
+    vid, _vname, ref_rel, prompt, lang = voice_cfg[:5]
+    pool = _gpt_ref_pool(vid)
+    return random.choice(pool) if pool else (ref_rel, prompt, lang)
 
 
 class TtsApp:
@@ -480,81 +617,13 @@ class TtsApp:
     def _looks_wav(data):
         return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
-    @staticmethod
-    def _to_mp3_bytes(data):
-        """把合成音频（wav）转成 64k 单声道 mp3 字节；已是 mp3 或失败返回 None。
-        用于实时合成缓存落盘前压缩：wav 约 1MB/句，mp3 约 0.1MB/句，省 90% 空间。
-        全程无窗口（NO_WINDOW_FLAGS + hidden_startupinfo），不弹命令行。"""
-        if not data:
-            return None
-        # 已经是 mp3 就不重复转
-        if (data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
-                or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
-            return None
-        if not TtsApp._looks_wav(data):
-            return None
-        ff = shutil.which("ffmpeg")
-        if not ff:
-            return None
-        fd, tmp_in = tempfile.mkstemp(suffix=".wav")
-        fd2, tmp_out = tempfile.mkstemp(suffix=".mp3")
-        os.close(fd); os.close(fd2)
-        try:
-            with open(tmp_in, "wb") as f:
-                f.write(data)
-            cmd = [ff, "-y", "-loglevel", "error", "-i", tmp_in,
-                   "-vn", "-ac", "1", "-ar", "24000", "-codec:a", "libmp3lame",
-                   "-b:a", "64k", tmp_out]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=120, creationflags=NO_WINDOW_FLAGS,
-                           startupinfo=hidden_startupinfo())
-            if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 1000:
-                with open(tmp_out, "rb") as f:
-                    return f.read()
-            return None
-        except Exception:
-            return None
-        finally:
-            for p in (tmp_in, tmp_out):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-    def __init__(self, model_dir, cache_dir):
-        self.model_dir = model_dir
+    def __init__(self, cache_dir):
         self.cache_dir = cache_dir
         os.makedirs(cache_dir, exist_ok=True)
-        # Kokoro 改成按需加载：当前音色列表里只有 GPT 角色，没必要开机就把
-        # Kokoro 模型装进内存。默认参数只给健康检查用，真正合成前会按模型刷新。
-        self.tts = None
-        self.kokoro_lock = threading.Lock()
-        self.load_seconds = 0
-        self.num_speakers = len(VOICE_NAMES)
-        self.sample_rate = 24000
         # 实时朗读散装 wav 缓存上限：超过就按最旧优先删，防止几天堆到几个 GB。
         # prebuilt/ 子目录是用户的预合成成果，绝对不碰。
         self._cache_max_bytes = 1.5 * 1024 * 1024 * 1024
         self._cache_last_prune = 0.0
-        # 实时合成（非预合成）的当前状态，供服务管理器显示「现在在干什么」。
-        # 只记录最近一句 + 累计句数，不存音频，开销可忽略。
-        self.live_lock = threading.Lock()
-        self.live = {
-            "state": "idle", "text": "", "voice": "",
-            "startedAt": 0.0, "finishedAt": 0.0,
-            "lastDuration": 0.0, "totalCount": 0, "error": "",
-            "doneSince": 0.0, "queued": 0,
-            # 按请求 ID 精确记录每句的状态，供朗读页判定「在做/排队/已完成/失败/没接到」，
-            # 不再靠超时时长去猜。reqId 由朗读页发 /tts 时带上。
-            "activeReqId": "", "queuedReqIds": [],
-            "doneReqIds": [], "failedReqIds": [],
-            # 朗读页上报的实时合成队列（队首=正在合成，其后=排队），供服务管理器显示
-            "queue": [], "queueAt": 0.0
-        }
-        # 实时合成串行锁：朗读天然有先后顺序，但前端会一次并行发当前句+后几句，
-        # ThreadingHTTPServer 下会同时抢同一个引擎，导致后句插到当前句前面合成、
-        # live 状态被后句覆盖。这里强制一句一句来，先到先合成，严格按顺序。
-        self.live_synth_lock = threading.Lock()
 
     def prune_audio_cache(self, force=False):
         """散装 wav 超过上限时删最旧的，保留最近使用的。低频调用（每 5 分钟一次）。"""
@@ -563,12 +632,12 @@ class TtsApp:
             return
         self._cache_last_prune = now
         try:
-            # 只扫根目录散装 wav/mp3（实时合成缓存）；prebuilt 是有用成果，跳过
+            # 只扫根目录散装 wav；prebuilt 是有用成果，跳过
             items = []
             total = 0
             for name in os.listdir(self.cache_dir):
                 p = os.path.join(self.cache_dir, name)
-                if not os.path.isfile(p) or not name.lower().endswith((".wav", ".mp3")):
+                if not os.path.isfile(p) or not name.lower().endswith(".wav"):
                     continue
                 try:
                     st = os.stat(p)
@@ -598,28 +667,8 @@ class TtsApp:
         except Exception as e:
             log("清理音频缓存失败: %s" % e, "WARN")
 
-    def ensure_kokoro(self):
-        """第一次用到 Kokoro 音色时才加载模型（本地 CPU 推理，不占显存）。"""
-        if self.tts is not None:
-            return self.tts
-        with self.kokoro_lock:
-            if self.tts is None:
-                t0 = time.time()
-                self.tts = build_tts(self.model_dir)
-                self.load_seconds = round(time.time() - t0, 2)
-                self.num_speakers = int(getattr(self.tts, "num_speakers", 0) or 0)
-                self.sample_rate = int(self.tts.sample_rate)
-                log("Kokoro 模型按需加载完成，耗时 %ss" % self.load_seconds)
-        return self.tts
-
     def voices(self):
         result = []
-        # 只保留体验较好的 51-53 号音色
-        for i in KEEP_SIDS:
-            if i >= self.num_speakers:
-                continue
-            name = VOICE_NAMES[i] if i < len(VOICE_NAMES) else "音色 %d" % (i + 1)
-            result.append({"id": str(i), "name": "%s（音色 %d）" % (name, i)})
         # GPT-SoVITS 角色音色（零样本克隆 + v4 微调，统一中文模型发音）
         for cfg in GPT_VOICES:
             result.append({"id": cfg[0], "name": cfg[1] + "（本地模型）"})
@@ -630,52 +679,15 @@ class TtsApp:
         if not text:
             raise ValueError("文本为空")
         voice = str(voice)
-        if voice in GPT_VOICE_MAP:
-            cfg = GPT_VOICE_MAP[voice]
-            # 专属端口（诗歌剧 v4）固定路由；零样本音色轮询 v2 进程池。
-            fixed_port = cfg[5] if len(cfg) > 5 else None
-            force_url = ("http://127.0.0.1:%d" % fixed_port) if fixed_port else None
-            return self._synth_gpt(text, rate, cfg, force_url=force_url)
-        self.ensure_kokoro()
-        manbo = False
-        if manbo:
-            sid = MANBO_SID if self.num_speakers > MANBO_SID else 0
-        else:
-            try:
-                sid = int(voice)
-            except (TypeError, ValueError):
-                sid = 18 if self.num_speakers > 18 else 0
-        if self.num_speakers and sid >= self.num_speakers:
-            sid = 0
-        speed = max(0.5, min(2.0, float(rate) / 100.0))
-        if manbo:
-            speed = round(speed * MANBO_SPEED_RATE, 3)
-
-        # 曼波音色单独缓存，且用较低采样率写出实现降调（浏览器按 header 播放即变低沉）
-        key = hashlib.md5(("%s|%s|%s|%s" % (text, "manbo" if manbo else sid, sid, speed)).encode("utf-8")).hexdigest()
-        wav_name = ("manbo_" if manbo else "") + key + ".wav"
-        wav_path = os.path.join(self.cache_dir, wav_name)
-        duration = None
-        if not os.path.exists(wav_path):
-            gen = sherpa_onnx.GenerationConfig()
-            gen.sid = sid
-            gen.speed = speed
-            gen.silence_scale = 0.2
-            audio = self.tts.generate(text, gen)
-            if not audio or len(audio.samples) == 0:
-                raise RuntimeError("语音生成失败")
-            write_sr = int(audio.sample_rate * (MANBO_PITCH_RATE if manbo else 1.0))
-            sf.write(wav_path, audio.samples, samplerate=write_sr, subtype="PCM_16")
-            duration = round(len(audio.samples) / write_sr, 3)
-        with open(wav_path, "rb") as f:
-            data = f.read()
-        if duration is None:
-            try:
-                info = sf.info(wav_path)
-                duration = round(info.duration, 3)
-            except Exception:
-                duration = None
-        return wav_name, data, duration, "audio/wav"
+        # 已移除 Kokoro 系统音色：非 GPT 音色（旧设置里的数字、空值等）统一回退到
+        # 零样本中文口播音色，避免老设备/重置后的默认音色朗读失败。
+        if voice not in GPT_VOICE_MAP:
+            voice = "gpt_cn_manbo"
+        cfg = GPT_VOICE_MAP[voice]
+        # 专属端口（微调音色）固定路由；零样本音色轮询 v2 进程池。
+        fixed_port = cfg[5] if len(cfg) > 5 else None
+        force_url = ("http://127.0.0.1:%d" % fixed_port) if fixed_port else None
+        return self._synth_gpt(text, rate, cfg, force_url=force_url)
 
     def _synth_gpt(self, text, rate, voice_cfg, force_url=None):
         """GPT-SoVITS 零样本音色：按音色带参考音频参数调用本地整合包 API。
@@ -685,11 +697,15 @@ class TtsApp:
         import io
         import urllib.parse
         import urllib.request
-        # 只加载当前音色需要的那套模型：零样本音色走 v2(9880)，诗歌剧 v4 走 9883。
+        # 只加载当前音色需要的那套模型：零样本音色走 v2(9880)，微调音色走各自专属端口。
         # 模型首次加载约 20 秒，这里等待就绪而不是直接回退系统语音。
         target_port = (int(force_url.rsplit(":", 1)[1]) if force_url
                        else (GPT_MANBO_PORTS[0] if GPT_MANBO_PORTS else 9880))
-        ensure_gpt_sovits(wait_seconds=75, port=target_port)
+        # 微调模型按需腾显存：装得下就保留其它音色，装不下才淘汰最久未用的。
+        # 目标端口已在监听时直接复用，A/B 音色来回切不再每次白等 20~40 秒。
+        _trim_v4_for(target_port)
+        # 微调模型首次加载实测约 86 秒（含显存清理），75 秒会在模型就绪前就放弃。
+        ensure_gpt_sovits(wait_seconds=150, port=target_port)
         vid, vname, ref_rel, prompt, prompt_lang = voice_cfg[:5]
         try:
             speed = max(0.5, min(2.0, float(rate) / 100.0))
@@ -708,12 +724,14 @@ class TtsApp:
             with open(wav_path, "rb") as f:
                 data = f.read()
         else:
-            # 参考音频路径：优先用整合包工作目录下的相对路径；
-            # 若本地 tts/refs 存在同名文件则改用绝对路径，兼容独立部署。
-            ref = ref_rel
-            local_ref = os.path.join(HERE, "refs", os.path.basename(ref_rel))
-            if os.path.exists(local_ref):
-                ref = local_ref
+            # 参考音频：从音色文件夹清单里随机挑一条（自带配对 prompt/lang）；
+            # 清单不可用时回退到 GPT_VOICES 内置的那一条。
+            # 清单给的是绝对路径直接用；回退的相对路径再尝试本地 tts/refs 同名文件，兼容独立部署。
+            ref, prompt, prompt_lang = pick_gpt_ref(voice_cfg)
+            if not os.path.isabs(ref):
+                local_ref = os.path.join(HERE, "refs", os.path.basename(ref))
+                if os.path.exists(local_ref):
+                    ref = local_ref
             params = {
                 "text": text, "text_language": "zh", "speed": speed,
                 "refer_wav_path": ref,
@@ -739,10 +757,7 @@ class TtsApp:
                 # 方式一：GET 接口带 ref 参数（整合包 api.py 支持，按请求隔离）
                 url = base_url + "/?" + urllib.parse.urlencode(params)
                 try:
-                    # 单句推理超时：模型就绪后正常几秒，20 秒足够；过长会让引擎
-                    # 偶发挂住的句把 live_synth_lock 握死，后面全堵。
-                    # 模型冷启动的等待在 ensure_gpt_sovits(wait_seconds=75) 里已完成。
-                    with urllib.request.urlopen(url, timeout=20) as resp:
+                    with urllib.request.urlopen(url, timeout=180) as resp:
                         data = resp.read()
                 except Exception as e:
                     errors.append(base_url + " GET: " + str(e))
@@ -761,7 +776,7 @@ class TtsApp:
                         headers={"Content-Type": "application/json"}
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=20) as resp:
+                        with urllib.request.urlopen(req, timeout=180) as resp:
                             data = resp.read()
                     except Exception as e:
                         errors.append(base_url + " POST: " + str(e))
@@ -795,13 +810,6 @@ class TtsApp:
             if not is_audio:
                 raise RuntimeError("GPT-SoVITS 返回了空音频：" + str(data[:200]))
             ext = ".mp3" if (data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")) else ".wav"
-            # 实时合成缓存统一压缩成 64k mp3 落盘（体积约 wav 的 1/12）。
-            # 转码失败就退回原 wav，绝不影响出声；前端按返回的 mime 播放。
-            if ext == ".wav":
-                mp3 = self._to_mp3_bytes(data)
-                if mp3:
-                    data = mp3
-                    ext = ".mp3"
             wav_path = os.path.join(self.cache_dir, base + ext)
             with open(wav_path, "wb") as f:
                 f.write(data)
@@ -833,17 +841,6 @@ class PrebuiltManager:
         # 签名命中复用，预合成写入或删书时签名变化自动失效，另有 2 秒 TTL 兜底。
         self._list_cache = None
         self._list_cache_lock = threading.Lock()
-        # hash→音频路径索引：整本书提交时若每句都递归 os.walk 找音频，
-        # 新句（清单里没有）会各扫一遍全盘，8789 句就是上亿次文件比对，
-        # 卡在「预合成开始」之前，任务永远 running/done=0，用户点什么都没反应。
-        # 改为启动时一次扫描建索引，之后按 hash O(1) 命中。
-        self._hash_index = None
-        self._hash_index_lock = threading.Lock()
-        # /prebuilt/status 的磁盘统计缓存：进朗读面板会每秒轮询，而统计要遍历
-        # 上万条清单逐条 stat，1.4 秒/次会把页面拖死（还在锁内，堵住其它请求）。
-        # 缓存 2 秒；进度数字(done/pending/currentText)仍实时，只缓存磁盘口径。
-        self._status_stat_cache = {}
-        self._status_stat_lock = threading.Lock()
         # GPT-SoVITS 推理吃显存，但 3090(24G) 单路仅占约 7G。
         # 默认 4 路并行把 GPU 吃满（实测 2 路时利用率仅 ~28%、风扇不转），
         # 最多 6 路，前端仍可手动下调；小显存卡选 1~2 路即可。
@@ -1060,37 +1057,63 @@ class PrebuiltManager:
         return (base == h or base.startswith(h + ".") or
                 base.endswith("_" + h) or base.endswith("-" + h))
 
-    def _build_hash_index(self):
-        """一次扫描 prebuilt 根，建立 hash → 真实文件路径。任务/查询共用，避免逐句全盘找。"""
-        with self._hash_index_lock:
-            if self._hash_index is not None:
-                return self._hash_index
-            idx = {}
-            for dirpath, _dirs, files in os.walk(self.root):
-                for name in files:
-                    stem = os.path.splitext(name)[0]
-                    # 文件名形如 第0298句_<hash>.mp3 或 <hash>.mp3
-                    for h in (stem.rsplit("_", 1)[-1], stem.rsplit("-", 1)[-1], stem):
-                        if len(h) == 32 and h not in idx:
-                            idx[h] = os.path.join(dirpath, name)
-                            break
-            self._hash_index = idx
-            return idx
-
-    def invalidate_hash_index(self):
-        """写入/删除音频后调用，让下一次查找重建索引。"""
-        with self._hash_index_lock:
-            self._hash_index = None
-
-    def find_audio_by_hash(self, h):
-        """书 ID / 音色对不上时按 hash 全局兜底，避免旧音频明明在却取不到。"""
-        if not h:
-            return None
-        fp = self._build_hash_index().get(str(h).lower())
-        return fp if fp and os.path.exists(fp) else None
+    # 按书缓存的 hash -> 路径索引：只在「同一本书」的音色目录里找，一次性建好复用。
+    # 旧实现每句都 os.walk 整个音频库（几万文件 × 几千句 = 启动扫描卡死），
+    # 目录改成按书分家后，跨书兜底早已没有意义，这里一并收窄到本书范围。
+    _book_hash_index = None
 
     @staticmethod
-    def _entry_file_path(folder, entry, h, index=None):
+    def _hash_from_name(name):
+        base = os.path.splitext(name)[0]
+        parts = [base]
+        for sep in ("_", "-", "."):
+            if sep in base:
+                parts.append(base.rsplit(sep, 1)[-1])
+        for cand in parts:
+            if len(cand) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in cand):
+                return cand.lower()
+        return None
+
+    def _build_book_hash_index(self, book_id):
+        """一次性扫描本书所有音色目录（含章节子目录）建 hash 索引，结果缓存。
+        只认 manifest 里 bookId 匹配的目录，不跨书乱找。"""
+        with self.lock:
+            if self._book_hash_index is None:
+                self._book_hash_index = {}
+            cached = self._book_hash_index.get(book_id)
+            if cached is not None:
+                return cached
+        bid = str(book_id or "")
+        book_dirs = []
+        for dirpath, _dirs, files in os.walk(self.root):
+            if "manifest.json" not in files:
+                continue
+            try:
+                with open(os.path.join(dirpath, "manifest.json"), "r", encoding="utf-8") as f:
+                    m = json.load(f)
+            except Exception:
+                continue
+            if str(m.get("bookId") or "") == bid:
+                book_dirs.append(dirpath)
+        idx = {}
+        for base_dir in book_dirs:
+            for dirpath, _dirs, files in os.walk(base_dir):
+                for name in files:
+                    hh = self._hash_from_name(name)
+                    if hh:
+                        idx.setdefault(hh, os.path.join(dirpath, name))
+        with self.lock:
+            self._book_hash_index[book_id] = idx
+        return idx
+
+    def find_audio_by_hash(self, h, book_id=None):
+        """按 hash 找音频：只查同一本书，走一次性索引，不再全库逐句遍历。"""
+        if not h or book_id is None:
+            return None
+        return self._build_book_hash_index(book_id).get(h)
+
+    @staticmethod
+    def _entry_file_path(folder, entry, h):
         """清单里记录的是相对路径；兼容早期只放 <hash>.mp3 的旧目录。"""
         rel = str((entry or {}).get("file") or (h + ".mp3")).replace("\\", "/")
         parts = [p for p in rel.split("/") if p and p not in (".", "..")]
@@ -1100,19 +1123,14 @@ class PrebuiltManager:
         legacy = os.path.join(folder, h + ".mp3")
         if os.path.exists(legacy):
             return legacy
-        if not h:
-            return None
-        # 音频被手工挪到章节子目录时，按 hash 找一次。优先用预建索引，
-        # 只有调用方没传索引（冷启动查询）才退回递归扫描。
-        if index is not None:
-            fp = index.get(str(h).lower())
-            return fp if fp and os.path.exists(fp) else None
-        for dirpath, _dirs, files in os.walk(folder):
-            for name in files:
-                base = os.path.splitext(name)[0]
-                if (base == h or base.startswith(h + ".") or
-                        base.endswith("_" + h) or base.endswith("-" + h)):
-                    return os.path.join(dirpath, name)
+        # 音频被手工挪到章节子目录时，按 hash 递归找一次。
+        if h:
+            for dirpath, _dirs, files in os.walk(folder):
+                for name in files:
+                    base = os.path.splitext(name)[0]
+                    if (base == h or base.startswith(h + ".") or
+                            base.endswith("_" + h) or base.endswith("-" + h)):
+                        return os.path.join(dirpath, name)
         return None
 
     def own_audio_hashes(self, book_id, voice, book_name=None):
@@ -1178,9 +1196,6 @@ class PrebuiltManager:
                 return self._list_cache[2]
         result = []
         try:
-            # 一次建好 hash→路径索引，下面逐句只做字典查找；否则每句 _entry_file_path
-            # 都递归扫目录，大败局 1.1 万句 = 5.8 秒，手机首次进朗读页就卡在这一步。
-            list_idx = self._build_hash_index()
             # 新布局是 书名/音色/章节/第N句.mp3，manifest 可能嵌套两层，递归找。
             for folder, _dirs, files in os.walk(self.root):
                 if "manifest.json" not in files:
@@ -1197,7 +1212,7 @@ class PrebuiltManager:
                 hashes, total_bytes = [], 0
                 formats = {}
                 for h, e in entries.items():
-                    fp = self._entry_file_path(folder, e, h, list_idx)
+                    fp = self._entry_file_path(folder, e, h)
                     if not fp:
                         continue
                     size = os.path.getsize(fp)
@@ -1339,41 +1354,11 @@ class PrebuiltManager:
             except OSError:
                 pass
 
-        self.invalidate_hash_index()
         return {"ok": not errors, "deleted": deleted, "bytes": total_bytes,
                 "voices": voices, "errors": errors}
 
-    def _disk_stat(self, book_id, voice, manifest, idx):
-        """磁盘真实已合成数/字节，按书+音色缓存 2 秒。用预建索引避免逐句递归扫描。"""
-        ck = (book_id, voice)
-        now = time.time()
-        with self._status_stat_lock:
-            hit = self._status_stat_cache.get(ck)
-            if hit and now - hit[0] < 2:
-                return hit[1]
-        d, _ = self.book_dir(book_id, voice)
-        saved = 0
-        saved_bytes = 0
-        for h, e in (manifest.get("entries") or {}).items():
-            fp = self._entry_file_path(d, e or {}, h, idx)
-            if fp:
-                try:
-                    sz = os.path.getsize(fp)
-                    if sz > 100:
-                        saved += 1
-                        saved_bytes += sz
-                except OSError:
-                    pass
-        val = (saved, saved_bytes)
-        with self._status_stat_lock:
-            self._status_stat_cache[ck] = (now, val)
-        return val
-
     def status(self, book_id, voice):
         key = self.status_key(book_id, voice)
-        # 索引只建一次（约 40ms），所有查找共用；必须在拿 self.lock 之前建，
-        # 否则建索引期间的 os.walk 会把其它请求一起堵在锁外。
-        idx = self._build_hash_index()
         with self.lock:
             job = self.jobs.get(key)
             if job:
@@ -1386,8 +1371,17 @@ class PrebuiltManager:
                 # 取消/失败时也告诉前端磁盘上真实存了多少句，
                 # 避免只报本次任务的 done/total 让人误以为已合成的音频全丢了。
                 try:
+                    saved = 0
+                    saved_bytes = 0
+                    d, _ = self.book_dir(book_id, voice)
                     m = self.load_manifest(book_id, voice) or {}
-                    saved, saved_bytes = self._disk_stat(book_id, voice, m, idx)
+                    for h, e in (m.get("entries") or {}).items():
+                        fp = self._entry_file_path(d, e, h)
+                        if fp and os.path.exists(fp):
+                            sz = os.path.getsize(fp)
+                            if sz > 100:
+                                saved += 1
+                                saved_bytes += sz
                     result["savedCount"] = saved
                     result["savedBytes"] = saved_bytes
                 except Exception:
@@ -1395,60 +1389,46 @@ class PrebuiltManager:
                 return result
         manifest = self.load_manifest(book_id, voice)
         if manifest:
-            # 空闲/完成态轮询也走缓存：大败局 2 万条 splitHashes 逐条 stat 要 0.6 秒，
-            # 页面每秒刷两次就卡。缓存 2 秒，期间磁盘统计不变（写入由任务分支处理）。
-            ck = (book_id, voice, "manifest")
-            now = time.time()
-            with self._status_stat_lock:
-                hit = self._status_stat_cache.get(ck)
-                if hit and now - hit[0] < 2:
-                    return hit[1]
-            def finish(res):
-                with self._status_stat_lock:
-                    self._status_stat_cache[ck] = (now, res)
-                return res
-
             # 统计口径统一到「当前分句」：splitHashes 是最近一次提交的全书句子 hash，
             # 只要其中任一音色磁盘上有真实音频就算已合成；绝不拿累积的 entries 数当分子。
             split_total = int(manifest.get("splitTotal") or 0)
             split_hashes = manifest.get("splitHashes") or []
             if split_total or split_hashes:
                 entries = manifest.get("entries") or {}
-                d0, _ = self.book_dir(book_id, voice)
-                # splitHashes 只在任务正常跑完时写；中断过的老清单有 splitTotal 却没有它，
-                # 直接数会得 0，用户以为一条都没合成。此时按磁盘真实音频数兜底。
-                if not split_hashes:
-                    real, _ = self._disk_stat(book_id, voice, manifest, idx)
-                    return finish({
-                        "state": "done", "total": split_total,
-                        "done": min(real, split_total), "errors": 0,
-                        "bookName": manifest.get("bookName"), "voice": manifest.get("voice")
-                    })
                 covered = 0
                 for h in split_hashes:
-                    fp = self._entry_file_path(d0, entries.get(h) or {}, h, idx)
+                    fp = self._entry_file_path(self.book_dir(book_id, voice)[0], entries.get(h) or {}, h)
                     if not fp:
-                        fp = idx.get(str(h).lower())  # 其它音色已有也算（索引直查）
+                        fp = self.find_audio_by_hash(h, book_id)  # 同书其它音色已有也算
                     if fp:
                         try:
                             if os.path.getsize(fp) > 100:
                                 covered += 1
                         except OSError:
                             pass
-                return finish({
+                return {
                     "state": "done", "total": split_total or len(split_hashes),
                     "done": min(covered, split_total or len(split_hashes)), "errors": 0,
                     "bookName": manifest.get("bookName"), "voice": manifest.get("voice")
-                })
+                }
             # 旧 manifest 没有 splitTotal：退回当前音色磁盘真实条目数，封顶到 total，
             # 避免分子超分母（历史分句残留仍可能让数字偏大，但不会再出现 1767/702）。
-            real, _ = self._disk_stat(book_id, voice, manifest, idx)
+            d, _ = self.book_dir(book_id, voice)
+            real = 0
+            for h, e in (manifest.get("entries") or {}).items():
+                fp = self._entry_file_path(d, e or {}, h)
+                if fp:
+                    try:
+                        if os.path.getsize(fp) > 100:
+                            real += 1
+                    except OSError:
+                        pass
             total = int(manifest.get("total") or 0)
-            return finish({
+            return {
                 "state": "done", "total": total,
                 "done": min(real, total) if total else real, "errors": 0,
                 "bookName": manifest.get("bookName"), "voice": manifest.get("voice")
-            })
+            }
         return {"state": "idle", "total": 0, "done": 0, "errors": 0}
 
     def start(self, payload):
@@ -1644,10 +1624,6 @@ class PrebuiltManager:
             manifest["chapters"] = chapters
         merge_extra_chapters()
         entries = manifest.setdefault("entries", {})
-        # 提交任务时刷新一次音频索引（可能距上次建索引期间已有新文件），
-        # 之后整批句子都走这份索引，不再逐句递归扫盘。
-        self.invalidate_hash_index()
-        hash_index = self._build_hash_index()
         # splitTotal = 最近一次提交时的「当前分句全书句数」，是统计口径的唯一权威。
         # 旧实现用 max(len(entries), len(texts)) 当 total，但 entries 是跨音色/跨历史
         # 分句累积的（换音色、改断句后旧 hash 一直留着），越滚越大，导致前端出现
@@ -1659,9 +1635,6 @@ class PrebuiltManager:
             submitted_hashes = len(texts)
         submitted_hashes = max(len(texts), submitted_hashes)
         manifest["splitTotal"] = submitted_hashes
-        # 提交时就写 splitHashes：任务中途中断/关窗口时，进度统计仍有依据，
-        # 不会退化成「有音频却显示 0/N」。（完成时 _run 末尾会用全量再覆盖一次。）
-        manifest["splitHashes"] = [self.text_hash(t) for t in texts]
         manifest["total"] = max(len(entries), submitted_hashes)
         # 过滤掉已存在音频的重复句，支持断点续合成。
         # ★ 覆盖模式(force=true)同样跳过「当前音色自己」已有真实音频的句子：
@@ -1677,7 +1650,7 @@ class PrebuiltManager:
         def audio_exists_for(hs):
             """只查当前音色目录里是否已有真实音频（覆盖/补做都据此跳过）。"""
             for hh in hs:
-                old = self._entry_file_path(d, entries.get(hh) or {}, hh, hash_index)
+                old = self._entry_file_path(d, entries.get(hh) or {}, hh)
                 if hh in entries and old and os.path.getsize(old) > 1000:
                     return hh
             return None
@@ -1702,9 +1675,9 @@ class PrebuiltManager:
                     e["order"] = i + 1
                 reused += 1
                 continue
-            # 当前音色没有，但其它音色已合成过这一句：只在补做模式跨音色复用。
-            # 覆盖模式必须用当前音色重做这句，绝不拿别的音色的音频顶替。
-            if not force and any(self.find_audio_by_hash(hh) for hh in self.text_hashes(text)):
+            # 覆盖模式不允许跨音色复用（上面 audio_exists_for 只查当前音色目录，
+            # 这里的 find_audio_by_hash 只查同一本书的索引，补做模式才生效）。
+            if not force and any(self.find_audio_by_hash(hh, book_id) for hh in self.text_hashes(text)):
                 reused += 1
                 continue
             todo.append((i, text, h, ch, cht, rel))
@@ -1797,8 +1770,10 @@ class PrebuiltManager:
                 if cht:
                     entry["chapterTitle"] = cht
                 entries[h] = entry
-                # 新音频即时进索引，同一次任务里其它音色/书的复用判断能立刻命中。
-                self._build_hash_index()[str(h).lower()] = mp3
+                # 索引建好后本轮新合成的句要即时补进去，后续查重/取音才认得。
+                if self._book_hash_index is not None and book_id in self._book_hash_index:
+                    for hh in self.text_hashes(text):
+                        self._book_hash_index[book_id].setdefault(hh, mp3)
             return True, ""
 
         # 有限并行的滑动窗口：始终保持最多 workers 句在合成，
@@ -1996,6 +1971,47 @@ class PrebuiltManager:
                 except Exception:
                     pass
 
+    def save_realtime_audio(self, book_id, book_name, voice, text, data, fmt, duration):
+        """实时合成的句子也落进预合成清单，下次同句直接命中本地音频。"""
+        try:
+            h = self.text_hash(text)
+            d, _ = self.book_dir(book_id, voice, book_name)
+            os.makedirs(d, exist_ok=True)
+            mpath = os.path.join(d, "manifest.json")
+            manifest = None
+            if os.path.exists(mpath):
+                try:
+                    with open(mpath, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                except Exception:
+                    manifest = None
+            if not manifest:
+                manifest = {"bookId": str(book_id or ""), "bookName": book_name or "",
+                            "voice": voice, "rate": 100, "createdAt": time.time(),
+                            "total": 0, "entries": {}}
+            entries = manifest.setdefault("entries", {})
+            if (entries.get(h) or {}).get("text"):
+                return {"saved": False, "hash": h}
+            ext = "mp3" if fmt == "mp3" else "wav"
+            rel = "realtime/" + h + "." + ext
+            out = os.path.join(d, "realtime", h + "." + ext)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(data)
+            entries[h] = {"duration": duration, "size": len(data), "file": rel,
+                          "format": ext, "text": text, "rate": 100,
+                          "voice": voice, "voices": [voice]}
+            manifest["total"] = len(entries)
+            self._save_manifest(mpath, manifest)
+            if self._book_hash_index is not None and book_id in self._book_hash_index:
+                for hh in self.text_hashes(text):
+                    self._book_hash_index[book_id].setdefault(hh, out)
+            log("实时合成存入预合成 %s/%s %s" % (book_name or book_id, voice, h[:10]), "INFO")
+            return {"saved": True, "hash": h}
+        except Exception:
+            log("实时合成写入预合成失败: " + traceback.format_exc(), "WARN")
+            return {"saved": False, "hash": ""}
+
     def audio_path(self, book_id, voice, h):
         """返回 (路径, MIME, 格式)。音色/书 ID 不匹配时按 hash 全局兜底。"""
         d, _ = self.book_dir(book_id, voice)
@@ -2003,7 +2019,7 @@ class PrebuiltManager:
         entry = ((manifest or {}).get("entries") or {}).get(h)
         path = self._entry_file_path(d, entry, h) if entry else None
         if not path:
-            path = self.find_audio_by_hash(h)
+            path = self.find_audio_by_hash(h, book_id)
         if not path:
             return None, None, None
         fmt = self.sniff_format(path)
@@ -2016,14 +2032,6 @@ class PrebuiltManager:
         一种音色做过这本书，就能在章节/正文里看到并直接播放。取音频仍走
         /prebuilt/audio，服务端会按 hash 全局兜底，不受 voice key 影响。
         """
-        # 朗读面板每 2 秒拉一次这份清单；大败局 4.8MB / 2 万条，每次全盘 walk +
-        # 逐条 stat 要 2 秒，界面就每 2 秒顿一下。缓存 3 秒（前端自身也缓存 2 秒）。
-        ck = ("merged", str(book_id or ""), str(preferred_voice or ""))
-        now = time.time()
-        with self._status_stat_lock:
-            hit = self._status_stat_cache.get(ck)
-            if hit and now - hit[0] < 3:
-                return hit[1]
         merged = {"bookId": str(book_id or ""), "bookName": "", "voice": "*",
                   "entries": {}, "chapters": [], "total": 0}
         ranks = {}
@@ -2080,13 +2088,97 @@ class PrebuiltManager:
         merged["chapters"] = [chapter_map[k] for k in sorted(chapter_map)]
         merged["total"] = max(merged["total"], len(merged["entries"]))
         merged["done"] = len(merged["entries"])
-        with self._status_stat_lock:
-            self._status_stat_cache[ck] = (now, merged)
         return merged
+
+
+class LiveSynthState:
+    """实时朗读的合成状态看板：给前端看门狗和「服务管理界面」提供真实状态。
+
+    前端每 1.2 秒轮询 /live/status 判断某句请求是已完成、在做还是失败，
+    服务端必须维护 requestId 的生命周期，否则看门狗只能靠 120 秒硬超时兜底。
+    历史请求只保留短窗口，避免无限增长。
+    """
+    KEEP_SECONDS = 300
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = {}     # reqId -> {"voice", "startedAt", "text"}
+        self.done = {}       # reqId -> {"at", "duration"}
+        self.failed = {}     # reqId -> {"at", "error"}
+        self.queue = []      # 前端上报的待合成文本快照
+        self.total = 0
+        self.lastDuration = 0
+        self.doneSince = 0
+        self.error = ""
+
+    def start(self, req_id, voice, text):
+        if not req_id:
+            return
+        now = time.time()
+        with self.lock:
+            self.active[req_id] = {"voice": str(voice or ""), "startedAt": now,
+                                   "text": str(text or "")[:120]}
+            self.total += 1
+            self.error = ""
+            self._prune(now)
+
+    def finish(self, req_id, duration):
+        if not req_id:
+            return
+        now = time.time()
+        with self.lock:
+            self.active.pop(req_id, None)
+            self.done[req_id] = {"at": now, "duration": duration or 0}
+            self.lastDuration = duration or 0
+            self.doneSince = now
+
+    def fail(self, req_id, error):
+        if not req_id:
+            return
+        now = time.time()
+        with self.lock:
+            self.active.pop(req_id, None)
+            self.failed[req_id] = {"at": now, "error": str(error or "")[:300]}
+            self.doneSince = now
+            self.error = str(error or "")[:300]
+
+    def set_queue(self, queue):
+        with self.lock:
+            self.queue = [str(x) for x in (queue or [])][:8]
+
+    def snapshot(self):
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            active_id = next(iter(self.active), "")
+            active_info = self.active.get(active_id) or {}
+            return {
+                "ok": True,
+                "state": "synthesizing" if self.active else "idle",
+                "voice": active_info.get("voice", ""),
+                "startedAt": active_info.get("startedAt", 0),
+                "activeReqId": active_id,
+                "doneReqIds": list(self.done.keys()),
+                "failedReqIds": list(self.failed.keys()),
+                "queuedReqIds": [k for k in self.active if k != active_id],
+                "queue": list(self.queue),
+                "totalCount": self.total,
+                "lastDuration": self.lastDuration,
+                "doneSince": self.doneSince,
+                "error": self.error,
+            }
+
+    def _prune(self, now):
+        """只在加锁上下文里调用，清掉过期的完成/失败记录。"""
+        cutoff = now - self.KEEP_SECONDS
+        for d in (self.done, self.failed):
+            for k in [k for k, v in d.items() if v.get("at", 0) < cutoff]:
+                d.pop(k, None)
 
 
 class Handler(BaseHTTPRequestHandler):
     app = None  # type: TtsApp
+    live = None  # type: LiveSynthState
     bind_host = "127.0.0.1"
 
     def log_message(self, fmt, *args):
@@ -2200,6 +2292,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/live/status":
+            # 实时朗读合成看板：前端每 1.2 秒据此判断请求是否还活着，
+            # 「服务管理界面」也用它显示当前句/队列。必须在 /api 代理之前处理。
+            self._json(self.live.snapshot() if self.live else {"ok": True, "state": "idle"})
+            return
+        if path == "/prebuilt/jobs":
+            # 管理器任务列表：复用预合成作业表，摘出 UI 需要的字段。
+            jobs = []
+            try:
+                with self.app.prebuilt.lock:
+                    for job in self.app.prebuilt.jobs.values():
+                        jobs.append({
+                            "bookId": job.get("bookId", ""),
+                            "bookName": job.get("bookName", ""),
+                            "voice": job.get("voice", ""),
+                            "state": job.get("state", ""),
+                            "total": job.get("total", 0),
+                            "done": job.get("done", 0),
+                            "errors": job.get("errors", 0),
+                            "engineLoading": bool(gpt_loading()),
+                        })
+            except Exception:
+                pass
+            self._json({"ok": True, "jobs": jobs})
+            return
         if path == "/gpt/policy":
             self._json({"ok": True, "autoRelease": GPT_AUTO_RELEASE})
             return
@@ -2216,63 +2333,12 @@ class Handler(BaseHTTPRequestHandler):
                     job["lastSeen"] = 0
             self._json({"ok": True})
             return
-        if path == "/prebuilt/jobs":
-            # 服务管理器：一次列出所有预合成任务（在跑/排队/刚结束），不必按书+音色逐个查。
-            # 关键：管理器轮询等同于「页面还开着」，刷新 running 任务的 lastSeen，
-            # 否则 20 秒看门狗会把正在合成的任务当成「页面关了」自动取消。
-            jobs = []
-            now = time.time()
-            with self.app.prebuilt.lock:
-                for key, job in self.app.prebuilt.jobs.items():
-                    state = job.get("state") or ""
-                    finished = float(job.get("finishedAt") or 0)
-                    # 已结束超过 5 分钟的不再列出，只留在跑/排队/刚结束的
-                    if state in ("done", "cancelled", "failed", "error") and finished and now - finished > 300:
-                        continue
-                    if state in ("running", "cancelling", "queued"):
-                        job["lastSeen"] = now
-                    voice = str(job.get("voice") or "")
-                    need_port = 9883 if voice == "gpt_shijuju" else (
-                        GPT_MANBO_PORTS[0] if GPT_MANBO_PORTS else 9880)
-                    jobs.append({
-                        "key": key,
-                        "bookId": job.get("bookId") or "",
-                        "bookName": job.get("bookName") or "",
-                        "voice": voice,
-                        "state": state,
-                        "done": job.get("done", 0), "total": job.get("total", 0),
-                        "errors": job.get("errors", 0),
-                        "startedAt": job.get("startedAt", 0), "finishedAt": finished,
-                        "engineLoading": bool(voice.startswith("gpt_") and
-                            state in ("running", "cancelling", "queued") and
-                            not _port_listening(need_port)),
-                    })
-            self._json({"ok": True, "jobs": jobs})
-            return
-        if path == "/live/status":
-            # 实时合成（非预合成）当前在干什么：正在合成哪句、音色、耗时、累计句数。
-            # 只读内存状态，不扫盘、不加载模型，管理器 2 秒轮询无压力。
-            with self.app.live_lock:
-                live = dict(self.app.live)
-                # 朗读页停止/关掉后不再上报队列，超过 12 秒就当队列已散，避免管理器一直挂着旧句
-                if live.get("queue") and time.time() - live.get("queueAt", 0) > 12:
-                    live["queue"] = []
-            live["ok"] = True
-            self._json(live)
-            return
         if path == "/health":
             # 这里只读状态，绝不触发加载：打开阅读器不应该把模型拉进显存。
             self._json({
                 "ok": True,
-                "engine": "sherpa-onnx",
-                "model": os.path.basename(self.app.model_dir),
-                "sampleRate": self.app.sample_rate,
-                "speakers": self.app.num_speakers,
-                "loadSeconds": self.app.load_seconds,
-                "kokoroReady": self.app.tts is not None,
-                "gptReady": any(_port_listening(p) for p in GPT_MANBO_PORTS),
-                "gptV4Ready": _port_listening(9883),
-                "gptLoading": gpt_loading()
+                "engine": "gpt-sovits",
+                **_gpt_health_state()
             })
             return
         if path == "/voices":
@@ -2282,16 +2348,11 @@ class Handler(BaseHTTPRequestHandler):
             # 手机远程预合成时直接从电脑读真实参数，不再靠手机本地设置猜音色。
             self._json({
                 "ok": True,
-                "model": os.path.basename(self.app.model_dir),
-                "sampleRate": self.app.sample_rate,
-                "speakers": self.app.num_speakers,
                 "voices": self.app.voices(),
                 "workers": {"default": self.app.prebuilt.default_workers,
                             "max": self.app.prebuilt.max_workers},
                 "rate": {"min": 50, "max": 200, "default": 100},
-                "gptReady": any(_port_listening(p) for p in GPT_MANBO_PORTS),
-                "gptV4Ready": _port_listening(9883),
-                "gptLoading": gpt_loading(),
+                **_gpt_health_state(),
                 "gptPorts": list(GPT_MANBO_PORTS)
             })
             return
@@ -2321,7 +2382,7 @@ class Handler(BaseHTTPRequestHandler):
             st = self.app.prebuilt.status(book_id, voice)
             # 任务刚提交、模型还在加载时，前端优先显示「正在加载语音引擎」，
             # 而不是让用户看着 0/N 的进度以为卡死。
-            need_port = 9883 if voice == "gpt_shijuju" else (GPT_MANBO_PORTS[0] if GPT_MANBO_PORTS else 9880)
+            need_port = gpt_port_for_voice(voice)
             st["engineLoading"] = bool(voice.startswith("gpt_") and
                                        st.get("state") in ("running", "cancelling") and
                                        not _port_listening(need_port))
@@ -2371,33 +2432,41 @@ class Handler(BaseHTTPRequestHandler):
             apk = _apk_path()
             version_code = 0
             version_name = ""
-            gradle = None
             if apk:
-                # 从 android/app/build.gradle 读取版本，避免维护独立版本号。
-                # 源码 build.gradle 在项目根 android/app/，部署目录里不存在；
-                # 从 HERE 逐级向上找，覆盖 dist/windows/tts 与 tts/ 两种运行位置。
-                base = HERE
-                for _ in range(5):
-                    g = os.path.join(base, "android", "app", "build.gradle")
-                    if os.path.isfile(g):
-                        gradle = g
-                        break
-                    g2 = os.path.join(base, "app", "build.gradle")
-                    if os.path.isfile(g2):
-                        gradle = g2
-                        break
-                    base = os.path.dirname(base)
-            if gradle:
+                # 版本以导出时写下的 version.json 为准：它和这个 APK 是同一次构建。
+                # 没有该文件（老版本导出的 APK）才回退读 build.gradle。
+                side = os.path.join(os.path.dirname(apk), "version.json")
                 try:
-                    with open(gradle, "r", encoding="utf-8", errors="ignore") as f:
-                        text = f.read()
-                    import re
-                    m = re.search(r"versionCode\s+(\d+)", text)
-                    if m: version_code = int(m.group(1))
-                    m = re.search(r'versionName\s+"([^"]+)"', text)
-                    if m: version_name = m.group(1)
+                    with open(side, "r", encoding="utf-8") as f:
+                        info = json.load(f)
+                    version_code = int(info.get("versionCode") or 0)
+                    version_name = str(info.get("versionName") or "")
                 except Exception:
                     pass
+                if not version_code:
+                    gradle = None
+                    base = HERE
+                    for _ in range(5):
+                        g = os.path.join(base, "android", "app", "build.gradle")
+                        if os.path.isfile(g):
+                            gradle = g
+                            break
+                        g2 = os.path.join(base, "app", "build.gradle")
+                        if os.path.isfile(g2):
+                            gradle = g2
+                            break
+                        base = os.path.dirname(base)
+                    if gradle:
+                        try:
+                            with open(gradle, "r", encoding="utf-8", errors="ignore") as f:
+                                text = f.read()
+                            import re
+                            m = re.search(r"versionCode\s+(\d+)", text)
+                            if m: version_code = int(m.group(1))
+                            m = re.search(r'versionName\s+"([^"]+)"', text)
+                            if m: version_name = m.group(1)
+                        except Exception:
+                            pass
             self._json({"ok": bool(apk), "versionCode": version_code,
                         "versionName": version_name,
                         "size": os.path.getsize(apk) if apk else 0})
@@ -2430,6 +2499,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0"))
+        if path == "/live/queue":
+            # 前端朗读队列快照：只记录文本供管理器展示，不影响合成链路。
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            except Exception:
+                payload = {}
+            if self.live:
+                self.live.set_queue(payload.get("queue") or [])
+            self._json({"ok": True})
+            return
+        if path == "/gpt/warm":
+            # 前端点朗读时的轻量预热：按音色把对应模型后台拉起，不阻塞本次请求。
+            voice = self.headers.get("X-Voice", "")
+            cfg = GPT_VOICE_MAP.get(str(voice or ""))
+            if not cfg:
+                self._json({"ok": False, "error": "未知音色"})
+                return
+            port = (cfg[5] if len(cfg) > 5 and cfg[5] else
+                    (GPT_MANBO_PORTS[0] if GPT_MANBO_PORTS else 9880))
+            if port in V4_PORTS and not _port_listening(port):
+                _trim_v4_for(port)
+            started = ensure_gpt_sovits(wait_seconds=0, port=port)
+            self._json({"ok": True, "voice": voice, "port": port, "ready": started})
+            return
         if path == "/gpt/policy":
             try:
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
@@ -2437,33 +2530,6 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {}
             auto = save_gpt_policy(payload.get("autoRelease", True))
             self._json({"ok": True, "autoRelease": auto})
-            return
-        if path == "/gpt/warm":
-            # 轻量预热：只后台拉起对应 GPT 音色的模型进程，不等待加载完成、不阻塞。
-            # 前端点朗读时先打这个请求，让模型加载与朗读页准备并行，缩短首句等待。
-            voice = str(self.headers.get("X-Voice", "") or "")
-            cfg = GPT_VOICE_MAP.get(voice)
-            if not cfg:
-                # 非 GPT 音色（Kokoro/SAPI 等）无需预热，绝不误拉起占显存的模型。
-                self._json({"ok": True, "port": 0, "skipped": True})
-                return
-            target_port = (cfg[5] if cfg and len(cfg) > 5 and cfg[5] else GPT_MANBO_PORTS[0])
-            ensure_gpt_sovits(wait_seconds=0, port=int(target_port))
-            self._json({"ok": True, "port": int(target_port)})
-            return
-        if path == "/live/queue":
-            # 朗读页把「正在合成 + 接下来几句」报上来，服务管理器实时显示队列。
-            # 只存文本，不扫盘不加载模型；浏览器停止朗读后不再报，状态查询侧会自动过期。
-            try:
-                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
-                queue = payload.get("queue") or []
-                queue = [str(x)[:120] for x in queue if isinstance(x, str)][:4]
-            except Exception:
-                queue = []
-            with self.app.live_lock:
-                self.app.live["queue"] = queue
-                self.app.live["queueAt"] = time.time()
-            self._json({"ok": True, "queue": queue})
             return
         if path == "/gpt/release":
             # 释放 GPT 音色进程回收显存。管理器「释放显存」按钮、主程序关窗都调这里。
@@ -2531,56 +2597,29 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/tts":
             self._json({"error": "未找到"}, 404)
             return
-        _req = ""
+        req_id = ""
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            _text = str(payload.get("text", "") or "")
-            _voice = str(payload.get("voice", "") or "")
-            _req = str(payload.get("requestId", "") or "")
-            # 串行排队：先登记这句在排队（含 reqId，供朗读页判定），但不改当前合成句。
-            with self.app.live_lock:
-                self.app.live["queued"] = self.app.live.get("queued", 0) + 1
-                if _req:
-                    _q = self.app.live.setdefault("queuedReqIds", [])
-                    if _req not in _q:
-                        _q.append(_req)
-            with self.app.live_synth_lock:
-                # 真正轮到这句才更新状态——等待中的句子绝不覆盖「正在合成」那句。
-                with self.app.live_lock:
-                    self.app.live["queued"] = max(0, self.app.live.get("queued", 1) - 1)
-                    if _req:
-                        _q = self.app.live.setdefault("queuedReqIds", [])
-                        if _req in _q:
-                            _q.remove(_req)
-                        self.app.live["activeReqId"] = _req
-                    self.app.live.update({
-                        "state": "synthesizing", "text": _text[:200], "voice": _voice,
-                        "startedAt": time.time(), "error": ""
-                    })
-                _t0 = time.time()
-                _ok = False
-                try:
-                    wav_name, data, duration, mime = self.app.synth(
-                        _text, _voice, payload.get("rate", 100)
-                    )
-                    _ok = True
-                finally:
-                    with self.app.live_lock:
-                        self.app.live["state"] = "idle"
-                        self.app.live["finishedAt"] = time.time()
-                        self.app.live["lastDuration"] = round(time.time() - _t0, 3)
-                        self.app.live["doneSince"] = time.time()
-                        if _ok:
-                            self.app.live["totalCount"] += 1
-                            if _req:
-                                _done = self.app.live.setdefault("doneReqIds", [])
-                                _done.append(_req)
-                                if len(_done) > 200:
-                                    del _done[:-200]
-                        if _req and self.app.live.get("activeReqId") == _req:
-                            self.app.live["activeReqId"] = ""
+            req_id = str(payload.get("requestId") or "")
+            if self.live:
+                self.live.start(req_id, payload.get("voice", ""), payload.get("text", ""))
+            wav_name, data, duration, mime = self.app.synth(
+                payload.get("text", ""),
+                payload.get("voice", ""),
+                payload.get("rate", 100)
+            )
+            if self.live:
+                self.live.finish(req_id, duration)
             # 合成完顺手检查缓存上限（内部 5 分钟节流，不会每次都扫盘）
             self.app.prune_audio_cache()
+            # 实时合成也按预合成口径落盘：下次同句命中本地音频，手机可一并下载。
+            saved = {"saved": False, "hash": ""}
+            if payload.get("bookId"):
+                saved = self.app.prebuilt.save_realtime_audio(
+                    payload.get("bookId"), payload.get("bookName", ""),
+                    payload.get("voice", ""),
+                    payload.get("prebuiltText") or payload.get("text", ""),
+                    data, "mp3" if mime == "audio/mpeg" else "wav", duration)
             host = self.headers.get("Host", "%s:8766" % self.bind_host)
             # 非 wav（如 GPT-SoVITS 返回 mp3）只用 data URL，按真实 MIME 播放
             audio_url = "http://%s/audio/%s" % (host, wav_name) if mime == "audio/wav" else ""
@@ -2590,57 +2629,45 @@ class Handler(BaseHTTPRequestHandler):
                 "audio": base64.b64encode(data).decode("ascii"),
                 "mime": mime,
                 "format": "mp3" if mime == "audio/mpeg" else "wav",
-                "duration": duration
+                "duration": duration,
+                "prebuiltSaved": saved.get("saved", False),
+                "prebuiltHash": saved.get("hash", "")
             })
         except Exception as e:
-            with self.app.live_lock:
-                self.app.live["state"] = "idle"
-                self.app.live["error"] = str(e)[:200]
-                self.app.live["finishedAt"] = time.time()
-                if _req:
-                    if self.app.live.get("activeReqId") == _req:
-                        self.app.live["activeReqId"] = ""
-                    _failed = self.app.live.setdefault("failedReqIds", [])
-                    _failed.append(_req)
-                    if len(_failed) > 200:
-                        del _failed[:-200]
-                    if _req in self.app.live.get("queuedReqIds", []):
-                        self.app.live["queuedReqIds"].remove(_req)
+            if self.live:
+                self.live.fail(req_id, str(e))
             log("合成失败: " + traceback.format_exc(), "ERR")
             self._json({"error": str(e)}, 400)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--host", default="0.0.0.0")
     args = parser.parse_args()
 
     cache_dir = os.path.join(HERE, "cache")
     load_gpt_policy()  # 显存策略从配置文件读入，与客户端是否在线无关
-    log("服务启动中 python=%s 模型=%s 端口=%d" % (sys.executable, args.model, args.port))
-    if not os.path.exists(os.path.join(args.model, "model.onnx")):
-        log("模型文件不存在: " + os.path.join(args.model, "model.onnx"), "ERR")
+    log("服务启动中 python=%s 端口=%d（GPT-SoVITS 音色，无本地基础模型）" % (sys.executable, args.port))
     try:
-        app = TtsApp(args.model, cache_dir)
+        app = TtsApp(cache_dir)
     except Exception:
-        log("模型加载失败:\n" + traceback.format_exc(), "ERR")
+        log("服务初始化失败:\n" + traceback.format_exc(), "ERR")
         raise
     # 整本书预合成：音频落在 cache/prebuilt，供桌面与安卓端直接播放
     app.prebuilt = PrebuiltManager(app, os.path.join(cache_dir, "prebuilt"))
     Handler.app = app
+    Handler.live = LiveSynthState()
     Handler.bind_host = args.host
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except Exception:
         log("端口绑定失败:\n" + traceback.format_exc(), "ERR")
         raise
-    log("AI TTS 就绪 http://%s:%d  speakers=%d sampleRate=%d（模型按需加载）" %
-        (args.host, args.port, app.num_speakers, app.sample_rate))
+    log("AI TTS 就绪 http://%s:%d（GPT-SoVITS 音色，模型按需加载）" % (args.host, args.port))
     # 不再开机预热 GPT-SoVITS：v2/v4 各占数 GB 显存，不用就别加载。
     # 第一次真正使用 GPT 音色时由 _synth_gpt -> ensure_gpt_sovits 按需拉起，
-    # 前端同时显示「正在加载语音引擎…」。Kokoro 也只在用到时加载。
+    # 前端同时显示「正在加载语音引擎…」。
     # 空闲回收守护线程：10 分钟没用到且没有在跑的预合成任务就释放 GPT 进程。
     threading.Thread(target=gpt_idle_reaper_loop, daemon=True).start()
     threading.Thread(target=client_exit_watchdog_loop, args=(server,), daemon=True).start()

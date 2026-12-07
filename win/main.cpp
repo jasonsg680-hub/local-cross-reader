@@ -11,6 +11,8 @@
 #include "HttpServer.h"
 #include "SapiVoice.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -21,6 +23,7 @@ using Microsoft::WRL::Callback;
 static const UINT WM_TTS_DONE = WM_APP + 1;
 static const UINT WM_TTS_VOICES = WM_APP + 2;
 static const UINT WM_MODEL_READY = WM_APP + 3;
+static const UINT WM_FIT_APPLY = WM_APP + 4;
 
 static HWND g_hwnd = nullptr;
 static ICoreWebView2Controller* g_controller = nullptr;
@@ -37,6 +40,17 @@ static ICoreWebView2Controller* g_mgr_controller = nullptr;
 static ICoreWebView2* g_mgr_webview = nullptr;
 
 namespace {
+// 贴合状态的辅助函数在 WndProc 之后定义，这里先声明供关窗/启动调用。
+bool LoadWindowFitState();
+void SaveWindowFitState(bool fitted);
+bool WindowIsFitted(HWND hwnd);
+void FitWindow(HWND hwnd);
+
+// 生命周期留痕函数在 WndProc 之后定义，这里先声明供关窗调用。
+void TraceLife(const std::string& event, const std::string& detail = "");
+void WriteHeartbeat();
+void ClearHeartbeat();
+
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return std::wstring();
@@ -165,7 +179,9 @@ void ApplyTitleBarTheme(const std::string& theme, const std::string& captionValu
             setAttribute(g_hwnd, 20, &dark, sizeof(dark));                // DWMWA_USE_IMMERSIVE_DARK_MODE
             captionSet = SUCCEEDED(setAttribute(g_hwnd, 35, &caption, sizeof(caption))); // DWMWA_CAPTION_COLOR
             setAttribute(g_hwnd, 36, &text, sizeof(text));                // DWMWA_TEXT_COLOR
-            setAttribute(g_hwnd, 34, &border, sizeof(border));            // DWMWA_BORDER_COLOR
+            // 外边框跟面板同色：浅色主题下 UI 分隔线(--border)接近白色，
+            // 直接拿来画窗口边框会露出 1px 白边；用面板底色就融进窗口了。
+            setAttribute(g_hwnd, 34, &caption, sizeof(caption));           // DWMWA_BORDER_COLOR
         }
         FreeLibrary(dwm);
     }
@@ -526,8 +542,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
 
+    // 启动显示后再补一次贴合：隐藏窗口时 DWM 边框取不到，会走窄 22px 的兜底路径，
+    // 关窗时几何检测就会把「已贴合」误判成「未贴合」。这条消息零延时补正。
+    case WM_FIT_APPLY:
+        FitWindow(hwnd);
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == 1) WriteHeartbeat();
+        return 0;
+
     case WM_CLOSE:
+        TraceLife("CLOSE", "reason=WM_CLOSE");
+        ClearHeartbeat();
         PostToPage("{\"type\":\"app-exit\"}");
+        // 记住关窗时是否仍处于贴合状态，下次启动自动贴合。
+        SaveWindowFitState(WindowIsFitted(hwnd));
         g_voice.Stop();
         if (g_server) g_server->Stop();
         // 关窗回收 GPT 显存（8766 继续常驻，朗读仍可用；下次用音色会自动重加载）
@@ -542,6 +572,234 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     default:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+}
+
+// ---- 进程生命周期留痕 ----
+// 与 window_fit.state 一样放在 exe 同目录，避免污染书库/设置。
+// reader_lifecycle.log：追加写，每行一条事件（启动/关窗/重启/异常）；
+// reader_heartbeat.txt：覆盖写，本次 pid + 最后心跳时间，正常退出时删掉。
+std::wstring LifeLogPath() { return ExeDir() + L"\\reader_lifecycle.log"; }
+std::wstring HeartbeatPath() { return ExeDir() + L"\\reader_heartbeat.txt"; }
+
+std::string LocalNow() {
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    char buf[64] = {};
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return buf;
+}
+
+void TraceLife(const std::string& event, const std::string& detail) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, LifeLogPath().c_str(), L"a") != 0 || !f) return;
+    fprintf(f, "[%s] pid=%lu event=%s", LocalNow().c_str(),
+            (unsigned long)GetCurrentProcessId(), event.c_str());
+    if (!detail.empty()) fprintf(f, " %s", detail.c_str());
+    fputc('\n', f);
+    fclose(f);
+}
+
+void WriteHeartbeat() {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, HeartbeatPath().c_str(), L"w") != 0 || !f) return;
+    fprintf(f, "pid=%lu time=%s\n", (unsigned long)GetCurrentProcessId(), LocalNow().c_str());
+    fclose(f);
+}
+
+void ClearHeartbeat() { DeleteFileW(HeartbeatPath().c_str()); }
+
+// 判断一个 pid 是否仍在运行；退出码可直接拿到，能区分"还在"与"已经没了"。
+bool ProcessAlive(unsigned long pid) {
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+}
+
+// 启动时检查上一次留下的心跳：若上次 pid 已不在，说明上次是非正常终止
+// （崩溃 / 外部 taskkill / 强关），写一条 ABNORMAL_EXIT，带上次 pid 和最后心跳时间。
+void CheckPreviousSession() {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, HeartbeatPath().c_str(), L"r") != 0 || !f) return;
+    char line[512] = {};
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
+    fclose(f);
+    std::string s(line);
+    unsigned long oldPid = 0;
+    size_t p = s.find("pid=");
+    if (p != std::string::npos) oldPid = strtoul(s.c_str() + p + 4, nullptr, 10);
+    size_t t = s.find("time=");
+    std::string lastTime = t == std::string::npos ? "" : s.substr(t + 5);
+    while (!lastTime.empty() && (lastTime.back() == '\r' || lastTime.back() == '\n')) lastTime.pop_back();
+    if (oldPid && !ProcessAlive(oldPid)) {
+        TraceLife("ABNORMAL_EXIT", "previous_pid=" + std::to_string(oldPid) +
+                  " last_heartbeat=" + lastTime + " (no clean shutdown record)");
+    } else if (oldPid && ProcessAlive(oldPid)) {
+        TraceLife("PREVIOUS_ALIVE", "previous_pid=" + std::to_string(oldPid) +
+                  " still running; this instance is a duplicate");
+    }
+}
+
+// 「贴合窗口」状态：关窗时按当前窗口是否仍处于贴合几何来记录，下次启动自动贴合。
+// 存在 exe 同目录的小文件里，跟书库/设置互不影响。
+std::wstring FitStatePath() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring s(path);
+    size_t slash = s.find_last_of(L"\\/");
+    return (slash == std::wstring::npos ? s : s.substr(0, slash)) + L"\\window_fit.state";
+}
+
+bool LoadWindowFitState() {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, FitStatePath().c_str(), L"rb") != 0 || !f) return false;
+    int c = fgetc(f);
+    fclose(f);
+    return c == '1';
+}
+
+void SaveWindowFitState(bool fitted) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, FitStatePath().c_str(), L"wb") == 0 && f) {
+        fputc(fitted ? '1' : '0', f);
+        fclose(f);
+    }
+}
+
+// 取用户实际看到的窗口矩形（排除 DWM 的不可见阴影/调整边框）。
+RECT VisibleWindowRect(HWND hwnd) {
+    RECT visible{};
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm) {
+        using DwmGetWindowAttributeFn = HRESULT (WINAPI *)(HWND, DWORD, LPVOID, DWORD);
+        auto getAttr = reinterpret_cast<DwmGetWindowAttributeFn>(
+            GetProcAddress(dwm, "DwmGetWindowAttribute"));
+        if (getAttr && SUCCEEDED(getAttr(hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */,
+                                        &visible, sizeof(visible)))) {
+            FreeLibrary(dwm);
+            return visible;
+        }
+        FreeLibrary(dwm);
+    }
+    GetWindowRect(hwnd, &visible);
+    return visible;
+}
+
+int FitWidthForWork(int workW) {
+    int width = static_cast<int>(workW * 0.45);
+    return width < 480 ? 480 : width;
+}
+
+bool WindowIsFitted(HWND hwnd) {
+    if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{};
+    if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    if (work.right <= work.left || work.bottom <= work.top) return false;
+    RECT vis = VisibleWindowRect(hwnd);
+    int expectedW = FitWidthForWork(work.right - work.left);
+    int w = vis.right - vis.left;
+    auto closeTo = [](int a, int b) { return a > b ? a - b <= 4 : b - a <= 4; };
+    return closeTo(vis.top, work.top) && closeTo(vis.bottom, work.bottom) && closeTo(w, expectedW);
+}
+
+// 窗口贴合：上边贴屏幕顶、下边贴任务栏上沿，宽度为所在显示器工作区宽度的 45%。
+// 水平位置保留点击时窗口的当前左坐标（不强行贴到屏幕左侧），只在超出可用区时向内收。
+// 关键：用窗口所在显示器的 rcWork（不是主屏 SPI_GETWORKAREA），多屏/虚拟显示器才不会贴错屏。
+void FitWindow(HWND hwnd) {
+    if (!hwnd) return;
+    // 最大化/最小化状态下 SetWindowPos 的尺寸位置会被系统忽略，必须先还原。
+    if (IsZoomed(hwnd) || IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    RECT work{};
+    if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+
+    int workW = work.right - work.left;
+    int workH = work.bottom - work.top;
+    if (workW <= 0 || workH <= 0) return;
+    int expectedVisibleW = FitWidthForWork(workW);
+
+    // 取当前窗口的可见左边缘，并换算回 SetWindowPos 用的窗口矩形坐标。
+    // DWM 扩展边框把不可见的阴影边框也算进去，它的 left 比 GetWindowRect.left 大几像素；
+    // 直接把 DWM 的 left 传给 SetWindowPos，贴合后窗口就会整体右移这段差值。
+    RECT win{};
+    RECT visible{};
+    bool gotRect = false;
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm) {
+        using DwmGetWindowAttributeFn = HRESULT (WINAPI *)(HWND, DWORD, LPVOID, DWORD);
+        auto getAttr = reinterpret_cast<DwmGetWindowAttributeFn>(
+            GetProcAddress(dwm, "DwmGetWindowAttribute"));
+        if (getAttr && SUCCEEDED(getAttr(hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */,
+                                        &visible, sizeof(visible)))) {
+            if (GetWindowRect(hwnd, &win)) {
+                int invisibleLeft = visible.left - win.left;
+                int invisibleRight = win.right - visible.right;
+                int invisibleBottom = win.bottom - visible.bottom;
+                // 45% 指的是用户看到的宽度；SetWindowPos 用的是窗口矩形宽度，
+                // 要把左右两条不可见阴影边框补进去，否则可见宽度会窄十几像素，
+                // WindowIsFitted 再拿可见宽度比对就会判成「没贴合」。
+                int width = expectedVisibleW + invisibleLeft + invisibleRight;
+                // 越界判断按可见左边缘算，最终传给 SetWindowPos 时扣掉不可见阴影边框。
+                int visibleLeft = visible.left;
+                if (visibleLeft < work.left) visibleLeft = work.left;
+                if (visibleLeft + expectedVisibleW > work.right) visibleLeft = work.right - expectedVisibleW;
+                int left = visibleLeft - invisibleLeft;
+                int top = work.top;
+                // 垂直方向同样补偿 DWM 不可见边框：SetWindowPos 的 height 是窗口矩形高度，
+                // 底边含一段不可见调整边框。不补的话可见底边会停在任务栏上沿之上若干像素，
+                // 看着像"贴不紧、留了条缝"。加进来后可见底边正好落在工作区底边（任务栏上沿）。
+                int height = workH + invisibleBottom;
+                SetWindowPos(hwnd, HWND_TOP, left, top, width, height,
+                             SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+                gotRect = true;
+            }
+        }
+        FreeLibrary(dwm);
+    }
+    if (!gotRect) {
+        if (GetWindowRect(hwnd, &win)) {
+            int left = win.left;
+            if (left < work.left) left = work.left;
+            if (left + expectedVisibleW > work.right) left = work.right - expectedVisibleW;
+            SetWindowPos(hwnd, HWND_TOP, left, work.top, expectedVisibleW, workH,
+                         SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+        }
+    }
+}
+
+// 通用设置的「重启应用」：先排一个隐藏的延迟启动，再走正常关窗流程，
+// 这样贴合状态、服务看门台和进度落盘都跟手动关窗一致，不会留下旧进程占端口。
+void RestartApplication() {
+    TraceLife("RESTART", "reason=app-restart-button");
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"cmd.exe /c \"ping -n 2 127.0.0.1 >nul & start \"\" /b \"" +
+                       std::wstring(exe) + L"\"\"";
+    std::vector<wchar_t> buffer(cmd.begin(), cmd.end());
+    buffer.push_back(L'\0');
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+        if (pi.hThread) CloseHandle(pi.hThread);
+    }
+    if (g_hwnd) PostMessage(g_hwnd, WM_CLOSE, 0, 0);
 }
 
 void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
@@ -574,67 +832,9 @@ void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
                            JsonGetString(message, L"text"),
                            JsonGetString(message, L"border"));
     } else if (type == "window-fit") {
-        // 窗口贴合：上边贴屏幕顶、下边贴任务栏上沿，宽度为所在显示器工作区宽度的 45%。
-        // 水平位置保留点击时窗口的当前左坐标（不强行贴到屏幕左侧），只在超出可用区时向内收。
-        // 关键：用窗口所在显示器的 rcWork（不是主屏 SPI_GETWORKAREA），多屏/虚拟显示器才不会贴错屏。
-        if (g_hwnd) {
-            // 最大化/最小化状态下 SetWindowPos 的尺寸位置会被系统忽略，必须先还原。
-            if (IsZoomed(g_hwnd) || IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
-
-            HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
-            MONITORINFOEXW mi{};
-            mi.cbSize = sizeof(mi);
-            RECT work{};
-            if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
-            else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-
-            int workW = work.right - work.left;
-            int workH = work.bottom - work.top;
-            if (workW > 0 && workH > 0) {
-                int width = static_cast<int>(workW * 0.45);
-                if (width < 480) width = 480;
-
-                // 取当前窗口的可见左边缘，并换算回 SetWindowPos 用的窗口矩形坐标。
-                // DWM 扩展边框把不可见的阴影边框也算进去，它的 left 比 GetWindowRect.left 大几像素；
-                // 直接把 DWM 的 left 传给 SetWindowPos，贴合后窗口就会整体右移这段差值。
-                int currentLeft = work.left;
-                int invisibleLeft = 0;    // 窗口矩形左边缘 → 可见左边缘的内缩
-                int invisibleBottom = 0;  // 窗口矩形下边缘 → 可见下边缘的内缩（DWM 底部不可见调整边框）
-                RECT win{};
-                RECT visible{};
-                bool gotRect = false;
-                HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-                if (dwm) {
-                    using DwmGetWindowAttributeFn = HRESULT (WINAPI *)(HWND, DWORD, LPVOID, DWORD);
-                    auto getAttr = reinterpret_cast<DwmGetWindowAttributeFn>(
-                        GetProcAddress(dwm, "DwmGetWindowAttribute"));
-                    if (getAttr && SUCCEEDED(getAttr(g_hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */,
-                                                    &visible, sizeof(visible)))) {
-                        if (GetWindowRect(g_hwnd, &win)) {
-                            invisibleLeft = visible.left - win.left;
-                            invisibleBottom = win.bottom - visible.bottom;
-                        }
-                        currentLeft = visible.left;  // 用户实际看到的左边缘
-                        gotRect = true;
-                    }
-                    FreeLibrary(dwm);
-                }
-                if (!gotRect && GetWindowRect(g_hwnd, &win)) currentLeft = win.left;
-
-                // 越界判断按可见左边缘算，最终传给 SetWindowPos 时扣掉不可见阴影边框。
-                int visibleLeft = currentLeft;
-                if (visibleLeft < work.left) visibleLeft = work.left;
-                if (visibleLeft + width > work.right) visibleLeft = work.right - width;
-                int left = visibleLeft - invisibleLeft;
-                int top = work.top;
-                // 垂直方向同样补偿 DWM 不可见边框：SetWindowPos 的 height 是窗口矩形高度，
-                // 底边含一段不可见调整边框。不补的话可见底边会停在任务栏上沿之上若干像素，
-                // 看着像"贴不紧、留了条缝"。加进来后可见底边正好落在工作区底边（任务栏上沿）。
-                int height = workH + invisibleBottom;
-                SetWindowPos(g_hwnd, HWND_TOP, left, top, width, height,
-                             SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-            }
-        }
+        FitWindow(g_hwnd);
+    } else if (type == "restart-app") {
+        RestartApplication();
     } else if (type == "open-model-manager") {
         EnsureModelManager();
     } else if (type == "open-manager") {
@@ -748,9 +948,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         return 0;
     }
 
+    // 启动留痕：先看上次有没有干净退出，再记本次启动（只记 GUI 阅读器，不含 --server 调试实例）。
+    CheckPreviousSession();
+    TraceLife("START", "cmd=" + WideToUtf8(GetCommandLineW()));
+    WriteHeartbeat();
+
     std::wstring root = FindProjectRoot();
     HttpServer server(root, root + L"\\library");
     if (!server.Start(8765)) {
+        TraceLife("EXIT", "reason=port-8765-busy");
+        ClearHeartbeat();
         MessageBoxW(nullptr, L"端口 8765 已被占用，请关闭其他实例后重试。", L"本地阅读器", MB_ICONERROR);
         CoUninitialize();
         return 1;
@@ -776,17 +983,30 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 820,
         nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) {
+        TraceLife("EXIT", "reason=window-create-failed");
+        ClearHeartbeat();
         server.Stop();
         CoUninitialize();
         return 1;
     }
+    // 每 15 秒刷新一次心跳；正常退出由 WM_CLOSE 清掉，残留即视为异常终止。
+    SetTimer(g_hwnd, 1, 15000, nullptr);
     // 再显式发一次，确保任务栏按钮在任何主题下都用应用图标
     if (wc.hIcon) SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
     if (wc.hIconSm) SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
+    // 先用默认深色画一遍边框/背景，等网页主题消息到达再覆盖；避免启动时露出浅色 1px 边。
+    ApplyTitleBarTheme("dark", "", "", "");
     // 按当前显示器 DPI 还原等效逻辑尺寸，避免高分屏一打开窗口显得很小。
     SizeStartupWindow(g_hwnd);
+    // 上次关窗时是贴合窗口状态，这次打开直接贴合；必须等窗口显示后 DWM 边框才可用，
+    // 再用一条零延时消息补一次，确保关窗检测看到的是真正贴合的几何。
+    bool restoreFit = LoadWindowFitState();
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);
+    if (restoreFit) {
+        FitWindow(g_hwnd);
+        PostMessage(g_hwnd, WM_FIT_APPLY, 0, 0);
+    }
 
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, nullptr, nullptr,
@@ -862,6 +1082,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    TraceLife("EXIT", "reason=message-loop-end");
+    ClearHeartbeat();
     g_voice.Stop();
     server.Stop();
     if (g_themeBrush) { DeleteObject(g_themeBrush); g_themeBrush = nullptr; }

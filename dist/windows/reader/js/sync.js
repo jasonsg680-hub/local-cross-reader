@@ -245,7 +245,8 @@ window.Sync = (function () {
 
   async function pullState(opts) {
     opts = opts || {};
-    const data = await request('/api/state');
+    // light：高频档只读小字段（不含 734KB 的 readmarks），避免每轮传 2MB。
+    const data = await request(opts.light ? '/api/state?light=1' : '/api/state');
     if (data.state) {
       let state = data.state;
       // 判断谁赢只看「最后一次真实操作的时间」，同步心跳本身不算操作。
@@ -329,22 +330,11 @@ window.Sync = (function () {
     return data.state;
   }
 
-  // 推前紧贴一次对齐：服务端 PUT /api/state 是整份覆盖（C++ 直接写文件），
-  // 若两端各自持有对方没有的已读增量，后推的一端会用偏旧快照把先推的增量冲掉。
-  // 推之前先取服务端最新 readmarks，用 importAll（并集）并进本地再推，
-  // 把「拉→推」竞态窗口从 5 秒定时压到一次网络往返；即便仍被覆盖，
-  // 本地记录只增不减，下一轮同步会自动补回，最终收敛到并集。
-  async function mergeRemoteReadmarks() {
-    try {
-      const data = await request('/api/state');
-      if (data && data.state && data.state.readmarks && window.ReadMarks) {
-        ReadMarks.importAll(data.state.readmarks);
-      }
-    } catch (e) { /* 离线或请求失败不阻断本地推送 */ }
-  }
-
-  async function pushState() {
-    await mergeRemoteReadmarks();
+  // 服务端 PUT /api/state 已改为按字段合并（进度按 actAt、书签/已读按书取新、
+  // 历史按 id 去重），两端并发推不会再互相覆盖，故不再需要「推前再拉一次」的
+  // 前端对齐——那次额外 GET 每轮多传 734KB，正是高频档跑不动的主因。
+  async function pushState(opts) {
+    opts = opts || {};
     const local = Bookmarks.exportAll();
     let lastBookId = null;
     try { lastBookId = localStorage.getItem(LAST_BOOK_KEY); } catch (e) { /* ignore */ }
@@ -355,7 +345,6 @@ window.Sync = (function () {
       bookmarks: local.bookmarks,
       progress: local.progress,
       deleted: local.deleted,
-      readmarks: window.ReadMarks ? ReadMarks.exportAll() : {},
       history: window.ReadingHistory ? ReadingHistory.exportAll() : [],
       bookSettings: window.BookSettings ? BookSettings.exportAll() : {},
       bookSettingsUpdatedAt: window.BookSettings ? BookSettings.updatedAt() : 0,
@@ -363,6 +352,10 @@ window.Sync = (function () {
       lastBookId,
       booksMeta: {}
     };
+    // 高频 light 档只推小字段；readmarks 留给低频全量档，避免每轮 734KB。
+    if (!opts.light) {
+      payload.readmarks = window.ReadMarks ? ReadMarks.exportAll() : {};
+    }
     return request('/api/state', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -417,14 +410,20 @@ window.Sync = (function () {
   // 自动同步：先拉取远端合并回本地，再把合并后的结果回写，保证两端进度一致。
   // 全程静默（不弹 toast、不刷 UI），由调用方决定是否刷新界面。
   let autoBusy = false;
-  async function syncNow(quiet) {
+  async function syncNow(quiet, light) {
     if (autoBusy) return false;
     if (!base() && location.protocol === 'file:') return false;
     autoBusy = true;
     try {
-      await migrateLegacyIds();
-      await pullState(quiet ? { quiet: true } : null);
-      await pushState();
+      // 高频 light 档跳过书名同步和离线改名补写（都是低频维护活），
+      // 只做核心的拉取+回推，把每轮压到几次小请求。
+      if (!light) {
+        await migrateLegacyIds();
+        await flushPendingMeta();
+      }
+      await pullState({ quiet: !!quiet, light: !!light });
+      if (!light) await syncDisplayNames();
+      await pushState({ light: !!light });
       return true;
     } catch (e) {
       return false;
@@ -437,6 +436,7 @@ window.Sync = (function () {
     return request('/api/book/' + encodeURIComponent(id), { method: 'DELETE' });
   }
 
+  // 写的是「显示名」：只改服务端名牌，不动 id、磁盘文件和阅读数据。
   async function postMeta(book) {
     try {
       await request('/api/meta', {
@@ -444,12 +444,72 @@ window.Sync = (function () {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: book.id, name: book.name, type: book.type, size: book.size })
       });
-    } catch (e) { /* 元数据同步失败不影响阅读 */ }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  const PENDING_META_KEY = 'reader.pendingMeta.v1';
+
+  function readPendingMeta() {
+    try { return JSON.parse(localStorage.getItem(PENDING_META_KEY) || '{}') || {}; }
+    catch (e) { return {}; }
+  }
+
+  function writePendingMeta(value) {
+    try { localStorage.setItem(PENDING_META_KEY, JSON.stringify(value)); } catch (e) { /* ignore */ }
+  }
+
+  function hasPendingMeta(id) {
+    return !!(readPendingMeta()[id]);
+  }
+
+  function queuePendingMeta(book) {
+    const pending = readPendingMeta();
+    pending[book.id] = { name: book.name, type: book.type, size: book.size };
+    writePendingMeta(pending);
+  }
+
+  // 离线改的名字先记着，联网后先把自己的显示名写上名牌，再读对端的。
+  async function flushPendingMeta() {
+    const pending = readPendingMeta();
+    const ids = Object.keys(pending);
+    if (!ids.length) return 0;
+    const books = await BookStore.listBooks();
+    const byId = new Map(books.map(book => [book.id, book]));
+    let done = 0;
+    for (const id of ids) {
+      const book = byId.get(id);
+      if (!book) { delete pending[id]; continue; }
+      const payload = Object.assign({}, book, {
+        name: pending[id] && pending[id].name ? pending[id].name : book.name
+      });
+      if (await postMeta(payload)) { delete pending[id]; done += 1; }
+    }
+    writePendingMeta(pending);
+    return done;
+  }
+
+  // 公共名牌：按 id 把服务端显示名套到本地，只改 name，不写回、不碰书文件。
+  async function syncDisplayNames() {
+    if (typeof window.readerApplyRemoteBookName !== 'function') return 0;
+    let remote = [];
+    try { remote = await listRemote(); } catch (e) { return 0; }
+    const local = await BookStore.listBooks();
+    const byId = new Map(local.map(book => [book.id, book]));
+    let changed = 0;
+    for (const item of remote) {
+      if (!item || !item.id || !item.name) continue;
+      const book = byId.get(item.id);
+      if (!book || book.name === item.name) continue;
+      if (await window.readerApplyRemoteBookName(item.id, item.name)) changed += 1;
+    }
+    return changed;
   }
 
   return {
     base, ping, info: ping, listRemote, uploadBook, uploadAll,
     downloadBook, deleteRemoteBook, migrateLegacyIds, pullState, pushState, postMeta, syncNow,
-    syncBooksToServer, syncBooksFromServer, replaceLegacyRefs, takeRemoteAdvances
+    syncBooksToServer, syncBooksFromServer, replaceLegacyRefs, takeRemoteAdvances,
+    flushPendingMeta, syncDisplayNames, queuePendingMeta, hasPendingMeta
   };
 })();

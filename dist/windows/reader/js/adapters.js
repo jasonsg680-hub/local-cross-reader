@@ -11,38 +11,90 @@
     })[ch]);
   }
 
-  // 滚动模式朗读跟句：
-  // 目标句已经在视口里 → 只按「它和上一句的文档位移」相对滚动，让新句落在上一句当前的屏幕位置，
-  //                        用户手动上下滚动调出来的相对位置因此被保留；
-  // 目标句不在视口里 / 首次朗读 / 换章重排 → 才把它带回固定起读位置（aim）。
-  // 返回新的 {docTop, chapter} 供下一次调用；docTop 是句子在滚动内容坐标系里的绝对位置，与 scrollTop 无关。
+  // 滚动模式朗读跟句 = 游戏摄像机式的视线跟随，TXT / EPUB 共用这一套：
+  //   · 连续朗读时视线只往下走：句子离顶部还不到预留线（视口高 15%）时视口不滚，
+  //     让句子自己往下走；过了预留线才按句子文档位移滚动，把视线钉在它现在的屏幕高度。
+  //     所以顶部距离是自然走出来的，不是每次都带回一个固定点；手动滚过的偏移照旧保留。
+  //   · 换章 / 首次起读 / 进度恢复：落点继承上一句稳定后的屏幕高度（prevRel），视线不跳；
+  //     没有可继承的值时用预留线兜底。顶部留白由调用点按继承高度预先撑开，
+  //     否则新章第一句在文档最顶端、继承高度比它靠下时会夹到 0、贴页顶。
+  //   · 句子冒出屏幕外（手动滚过头）：从哪边出去就从哪边回来——上方出去拉回顶部预留线，
+  //     下方出去拉回底部预留线。没有这层兜底时，出屏句子会按位移滚动永远卡在屏外回不来。
   function followSentenceScroll(ctx) {
     const s = ctx.s || { top: 0, max: 0, client: 0 };
     const pad = ctx.lift || 0; // 当前已加的「大框」padding-bottom
     // s.max 已含 padding；扣掉它才是正文的物理最大滚动位置。
     const physMax = Math.max(0, s.max - pad);
     const absTop = s.top + ctx.rel;
-    // absTop 要扣掉 padding 带来的位移才是正文文档坐标（padding 把内容往上顶了 pad）。
-    const cleanAbsTop = absTop - pad;
-    const height = ctx.elHeight || 0;
-    const inView = ctx.rel >= -2 && ctx.rel + height <= s.client + 2;
-    const continuous = !ctx.instant && ctx.chapter === ctx.prevChapter &&
-      Number.isFinite(ctx.prevTop) && s.client > 0;
-    // 「大框」：句子按起读位置算出的目标超过正文物理底部时，给滚动容器加
-    // padding-bottom（只增不减），把大框撑大，让最后几句继续顶到 aim。
-    const wantAbs = cleanAbsTop - ctx.aim;
-    const need = Math.max(0, wantAbs - physMax);
+    // absTop 是句子在滚动内容坐标系里的真实文档坐标：scrollTop + 相对视口位置。
+    // 大框只往容器底部追加可滚空间，不会顶动已有正文，这里绝不能再减 pad。
+    const cleanAbsTop = absTop;
+    const client = s.client || 0;
+    const h = Math.min(ctx.elHeight || 0, client); // 句子高度，封顶到视口避免长句误判出屏
+    // 顶部预留线：句子离顶部不到它时先不滚，让句子自己走出来；冒出上方也拉回到它。
+    const reserve = client * 0.15;
+    // 继承的视线高度 = 上一句稳定后的屏幕位置（离顶部距离），先打 8 折再封顶视口一半：
+    // 完全照搬会把上一句的位置一路传下去、越翻越靠下；打折后视线略微上移，
+    // 上限 50% 保证新句不会落到屏幕下半部。首次朗读无继承值时用预留线兜底。
+    const inherited = Number.isFinite(ctx.prevRel) ? ctx.prevRel : -1;
+    const aim = inherited >= 0 ? Math.min(inherited * 0.8, client * 0.5) : reserve;
+
+    const continuous = !ctx.instant && !ctx.rebase && ctx.chapter === ctx.prevChapter &&
+      Number.isFinite(ctx.prevTop) && client > 0;
+    let wantScroll;
+    let effAbsTop = cleanAbsTop; // 撑顶部留白后的句子文档坐标（返回值也用它，供下一句继承）
+    if (ctx.rebase) {
+      // 换句起读（点另一句朗读）：不滚动视口、不带回，直接以新句现在的屏幕位置立基准。
+      // 否则 prevTop 还是上一句坐标，会被当成连续朗读按位移把新句拉到上一句的位置。
+      wantScroll = s.top;
+    } else if (!continuous) {
+      // 换章 / 首次起读 / 进度恢复：落到继承的视线高度 aim。
+      // 新章第一句在文档最顶端，cleanAbsTop 往往小于 aim，滚动量会被夹到 0、句子贴页顶。
+      // 撑一段顶部留白把正文整体下移 (aim-cleanAbsTop)，句子靠留白落到 aim，视线不跳。
+      // 关键：必须同步补偿文档坐标，否则返回的 rel/docTop 是撑留白前的旧值，下一句继承就偏。
+      if (cleanAbsTop < aim - 1 && ctx.setHead) {
+        const addHead = aim - cleanAbsTop;
+        ctx.setHead((ctx.head || 0) + addHead);
+        effAbsTop = cleanAbsTop + addHead;
+      }
+      wantScroll = effAbsTop - aim;
+    } else if (ctx.rel < 0) {
+      // 句子冒出屏幕上方：从上方出去就从上方回来，拉回顶部预留线。
+      wantScroll = cleanAbsTop - reserve;
+    } else if (ctx.rel > client - h) {
+      // 句子冒出屏幕下方：从下方出去就从下方回来，拉回底部预留线。
+      // 关键：这里必须在 rel<reserve 之前判，且不能用「按位移滚动」——
+      // 否则出屏句子会稳定在屏外 rel、后续每句都跟着卡在屏外，永远回不来。
+      wantScroll = cleanAbsTop - (client - reserve - h);
+    } else if (ctx.rel < reserve) {
+      // 还在顶部预留区内：视口不滚，让句子自己往下走，走到预留线再开始跟随。
+      wantScroll = s.top;
+    } else {
+      // 已过预留线：按句子文档位移滚视口，当前句留在它现在的屏幕位置（视线不动）。
+      wantScroll = s.top + (cleanAbsTop - ctx.prevTop);
+    }
+
+    // 「大框」：底部留白不仅要让句子停在视线高度，还要够把它手动拉到「屏幕最顶」。
+    // 原来只按 wantScroll（句子落在 aim≈视口15%）补 pad，最后一行拉到 max 时只能到
+    // rel≈aim，想往上顶却顶不上去——就是「下面余量不够、被往下顶」的根因。
+    // 改为按句子文档坐标 absTop 补：pad >= absTop - physMax 才能让该句滚到 rel=0。
+    // 「正正好好」就是 absTop-physMax，再多给一丢丢余量（半行、封顶 20px）兜底，别太多。
+    // 句子还没贴到物理底（over<=0）时原本就能拉到顶，一点都不加，别让开头凭空多留白。
+    // 只增不减；want 仍按 wantScroll 取，所以朗读落点不变，只是可滚范围变大。
+    const over = effAbsTop - physMax;
+    const reachTop = over > 0 ? over + Math.max(8, Math.min(h * 0.5, 20)) : 0;
+    const need = Math.max(wantScroll - physMax, reachTop);
     const newPad = Math.max(pad, need);
-    // 进入大框阶段后一律用绝对起读位置，不再用相对位移（否则最后几句越走越靠下）。
-    const inTail = newPad > 1 || need > 1;
-    const wantScroll = (continuous && inView && !inTail)
-      ? s.top + (cleanAbsTop - ctx.prevTop)
-      : wantAbs;
     if (ctx.setLift && Math.abs(newPad - pad) > 1) ctx.setLift(newPad);
     // padding 撑大后 s.max 会同步增大，设滚动位置时用新的 max。
     const want = Math.max(0, Math.min(s.max + (newPad - pad), wantScroll));
     if (Math.abs(s.top - want) > 1) ctx.setTop(want);
-    return { docTop: cleanAbsTop, chapter: ctx.chapter };
+    // 本句最终稳定在屏幕上的位置（离顶部距离），传给下一句继承视线高度。
+    // 换章撑了留白时用 effAbsTop（含留白），否则下一句继承到的坐标会对不上。
+    return {
+      docTop: effAbsTop, rel: effAbsTop - want,
+      chapter: ctx.chapter, anchored: true
+    };
   }
 
   // 1x1 透明 GIF：MOBI 图片解析失败时用它占位，避免留下破图图标或空白塌陷。
@@ -583,9 +635,45 @@
     const content = document.querySelector('#content');
     // 用 .epub-container 是否存在判断 EPUB（不依赖 #content 的 class，按页/滚动都可能变）。
     const host = content && content.querySelector('.epub-container');
-    const sc = host || document.querySelector('#viewport');
-    if (sc) sc.style.paddingBottom = v ? v + 'px' : '';
+    if (host) {
+      // EPUB：host 在文档流里，padding-bottom 能真正撑开它的滚动高度。
+      host.style.paddingBottom = v ? v + 'px' : '';
+    } else if (content) {
+      // TXT/MOBI：滚动容器是 #viewport，正文 #content 是 absolute inset:0，
+      // 给 #viewport 加 padding 不会改变它的 scrollHeight（实测完全不变），
+      // 句子就滚不到起读点、一路贴底漂移。必须给正文尾部追加撑高。
+      // 用 ::after 伪元素 + CSS 变量：render() 重建 innerHTML 时伪元素仍在，
+      // 不会像真 DOM 节点那样被清掉。
+      content.style.setProperty('--lift-h', v ? v + 'px' : '0px');
+    }
   };
+
+  // 朗读跟句的「起读留白」= 末尾抬升的对称版本：
+  // 开头几句的文档坐标还小于 aim，滚动被夹在 0，句子只能贴视口顶部、每句爬一个行高。
+  // 给滚动容器顶部补一段空白，第一句就能落到 aim，整章从第一句起固定在起读线。
+  // 只在朗读期间存在：停止/暂停/换章/切模式时清零，正文回到真实高度，滚轮全程原生。
+  window.__readerFollowHead = 0;
+  window.readerFollowHead = function (px) {
+    const v = Math.max(0, Math.round(px || 0));
+    window.__readerFollowHead = v;
+    const content = document.querySelector('#content');
+    const host = content && content.querySelector('.epub-container');
+    if (host) {
+      // EPUB：host 加 padding-top，和 lift 的 padding-bottom 对称，不被 epub.js 重排吞掉。
+      host.style.paddingTop = v ? v + 'px' : '';
+    } else if (content) {
+      // TXT/MOBI：正文 ::before + CSS 变量真正撑开顶部（同 lift 的 ::after）。
+      content.style.setProperty('--head-h', v ? v + 'px' : '0px');
+    }
+  };
+  // 朗读结束/换章/切模式时统一撤掉顶部留白与底部大框，正文回到真实高度。
+  window.readerFollowReset = function () {
+    if (window.readerFollowLift) window.readerFollowLift(0);
+    if (window.readerFollowHead) window.readerFollowHead(0);
+    window.__readerHeadAim = null; // 基线一并清掉，下次起读才会重新撑开顶部留白
+  };
+  // 点另一句起读：下一次 highlight 用它把新句当前屏幕位置立为新基准，不拉到旧句位置。一次性。
+  window.readerTtsRebase = function () { window.__readerTtsRebase = true; };
 
   function cjkScore(text) {
     const sample = String(text || '').slice(0, 65536);
@@ -821,25 +909,91 @@
     return sorted.map(it => String((it && it.str) || '')).join(' ');
   }
 
+  // 记住「当前正在朗读的那一句」文本：正文重绘（applyLayout/renderPage/换章）会清掉
+  // active，异步高亮或 iframe 重建时又可能没及时套回来，看着像句子还没读完蓝色就没了。
+  // 重绘后按文本重套即可恢复，不依赖易错位的章内索引。
+  let activeSpeechText = '';
   function clearHighlights(root) {
     if (!root) return;
     root.querySelectorAll('.tts-unit.active').forEach(el => el.classList.remove('active'));
+  }
+  // 在一个（可能是新建的）根节点里把当前朗读句重新标蓝。
+  function restoreActiveHighlight(root) {
+    if (!root || !activeSpeechText) return;
+    const el = findUnitByText(root, -1, activeSpeechText);
+    if (el) el.classList.add('active');
+  }
+
+  // 朗读队列的文本可能来自未转简体的原始文档（next 章预取），而正文 DOM 在
+  // 开启「转简体」后是简体；两边按原文比对会失败，高亮/已读标记落到上一句。
+  // canon 统一走 canonForMatch（无条件转简体，与显示开关无关），繁简写法不再影响定位。
+  // 人名中间的点可能是 ·、•、・ 等不同写法，朗读队列和正文一旦写法不同，
+  // 同一句会被判成两句，蓝色先跳到前面一句再跳回来，看着像闪一下。
+  const canonFind = s => canonForMatch(String(s == null ? '' : s).replace(/\s+/g, ' ').trim())
+    .replace(/[·•・‧⋅]/g, '·').replace(/[‐-―]/g, '-');
+
+  // 为当前正文根节点建一次「文本 → 句子元素」索引，供 applyStoredReadMarks
+  // 恢复几百上千条已读时复用。原来每条已读都把整页句子扫一遍找文本，
+  // 一章读了几百句就是 几百×几百 次 canon 比较，切章/切面板时明显卡顿；
+  // 建一次索引后每条已读 O(1) 命中。索引只活一次重绘，不跨文档缓存，
+  // 简繁切换/翻页换了 DOM 就失效重建，不会标到旧句子上。
+  function buildFindIndex(root) {
+    const all = Array.prototype.slice.call(root.querySelectorAll('.tts-unit[data-tts]'));
+    const canonOf = new Array(all.length);
+    const byText = new Map();
+    for (let i = 0; i < all.length; i++) {
+      const k = canonFind(all[i].textContent);
+      canonOf[i] = k;
+      if (k && !byText.has(k)) byText.set(k, []);
+      if (k) byText.get(k).push(i);
+    }
+    return { root, all, canonOf, byText, byIndex: null };
   }
 
   // 用“当前朗读的文本”定位正文句子。
   // 朗读队列的章内索引与正文 data-tts 一旦错位，蓝色就会落到上一句；
   // 文本匹配可纠正这类偏移，保证蓝色高亮落在正在读的那一句。
-  function findUnitByText(root, index, text) {
+  // idx 可选：传入 buildFindIndex 的结果则用预建索引 O(1) 命中；不传则逐句扫描
+  // （朗读单句等高亮等低频路径仍走原样，避免为一条记录付建索引的代价）。
+  function findUnitByText(root, index, text, idx) {
     if (!root) return null;
-    const norm = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-    // 朗读队列的文本可能来自未转简体的原始文档（next 章预取），而正文 DOM 在
-    // 开启「转简体」后是简体；两边按原文比对会失败，高亮/已读标记落到上一句。
-    // canon 统一走 canonForMatch（无条件转简体，与显示开关无关），繁简写法不再影响定位。
-    // 人名中间的点可能是 ·、•、・ 等不同写法，朗读队列和正文一旦写法不同，
-    // 同一句会被判成两句，蓝色先跳到前面一句再跳回来，看着像闪一下。
-    const canon = s => canonForMatch(norm(s)).replace(/[·•・‧⋅]/g, '·').replace(/[‐-―]/g, '-');
+    const canon = canonFind;
     const target = canon(text);
+    if (idx && idx.root === root) {
+      const all = idx.all, canonOf = idx.canonOf, byText = idx.byText;
+      // 关键：没有文本可核对时，绝不裸用这个索引命中，宁可不标也不误标。
+      const byIndex = all[index];
+      if (byIndex && (!target || canonOf[index] === target)) return byIndex;
+      if (target) {
+        const lo = Math.max(0, index - 3), hi = Math.min(all.length, index + 4);
+        for (let i = lo; i < hi; i++) {
+          if (canonOf[i] === target) return all[i];
+        }
+        // 全局精确匹配；重复文本时选离当前索引最近的
+        const hits = byText.get(target);
+        if (hits && hits.length) {
+          let best = null, bestDist = Infinity;
+          for (let k = 0; k < hits.length; k++) {
+            const dist = Math.abs(hits[k] - index);
+            if (dist < bestDist) { best = all[hits[k]]; bestDist = dist; }
+          }
+          if (best) return best;
+        }
+        // 包含关系只作 PDF 文字层被切碎时的兜底，且限定在索引邻域
+        for (let i = lo; i < hi; i++) {
+          const t = canonOf[i];
+          if (t && (t.indexOf(target) >= 0 || target.indexOf(t) >= 0)) return all[i];
+        }
+        return null;
+      }
+      return byIndex || null;
+    }
     const all = root.querySelectorAll('.tts-unit[data-tts]');
+    // 关键：EPUB 一章跨多个 spine 文件时，朗读队列用「整章序号」，而正文 DOM 的
+    // data-tts 是「当前页内序号」。两者数字常常重叠却指向完全不同的句子。旧代码
+    // 在文本匹配失败后无条件 return byIndex（拿整章序号查页内 data-tts），于是
+    // 读到后面时，前面同序号的句子被误标成已读——用户看到「没读的地方冒黄标」。
+    // now：没有文本可核对时，绝不裸用这个索引命中，宁可不标也不误标。
     const byIndex = root.querySelector('.tts-unit[data-tts="' + index + '"]');
     if (byIndex && (!target || canon(byIndex.textContent) === target)) return byIndex;
     if (target) {
@@ -863,16 +1017,43 @@
         const t = canon(all[i].textContent);
         if (t && (t.indexOf(target) >= 0 || target.indexOf(t) >= 0)) return all[i];
       }
+      // 有目标文本却一句都没匹配上：说明这一句不在当前页（整章序号 ≠ 页内序号）。
+      // 此时 byIndex 是同号但不同文的句子，绝不能标。让调用方跳过，等翻到它所在页再标。
+      return null;
     }
     return byIndex;
   }
 
-  function markUnitRead(root, index, text) {
+  // 判断某句是否"有下划线"（已预合成/已下载）。手机正文页 panel=reader 时
+  // pb-done 类会被移除、CSS 也会隐藏绿线，所以不能只看 DOM class，按文本集合判断。
+  // 点句朗读、已读黄标都用它，保证「有下划线 ⇔ 能点读 ⇔ 划黄」三者严格关联。
+  function hasPrebuiltText(text) {
+    if (!prebuiltDoneTexts || !prebuiltDoneTexts.length) return false;
+    const t = normPb(text);
+    if (!t) return false;
+    if (prebuiltDoneTexts.indexOf(t) >= 0) return true;
+    // 与 applyPrebuiltDone 同一个包含兜底，覆盖清单把标题拼在正文前面的老格式。
+    if (prebuiltDoneTexts.length < 600) {
+      for (let i = 0; i < prebuiltDoneTexts.length; i++) {
+        const x = prebuiltDoneTexts[i];
+        if (x.indexOf(t) >= 0 || (t.length >= 10 && t.indexOf(x) >= 0)) return true;
+      }
+    }
+    return false;
+  }
+  function markUnitRead(root, index, text, idx) {
     if (!root || index < 0) return;
     // 读完的句子变纯黄：清掉它自己的蓝色，不再全局清蓝，
     // 避免把正在读的下一句的蓝色一起抹掉导致蓝点留在上一句。
-    const el = findUnitByText(root, index, text);
-    if (el) { el.classList.add('read'); el.classList.remove('active'); }
+    const el = findUnitByText(root, index, text, idx);
+    if (!el) return;
+    // 有预合成清单时，黄标只划在带下划线的句子上，三者严格关联；
+    // 全书没预合成（纯实时朗读）时保持原样，否则读完一整章一个黄标都没有。
+    if (prebuiltDoneTexts.length && !hasPrebuiltText(el.textContent)) return;
+    el.classList.add('read');
+    // 蓝色当前句保留到下一句 onStart 真正高亮时再换走：
+    // 一句读完到下一句开始之间有间隔，提前清蓝会看着像还没读完就没了。
+    // activeSpeechText 也继续留着，重绘时才能把这句蓝恢复回来。
   }
 
   // 预合成/已下载句子的标记：按文本集合给正文句子加 .pb-done 类。
@@ -883,11 +1064,16 @@
     // 不归一化就会整批匹配失败，切繁简后预合成下划线全丢。
     return canonForMatch(String(s == null ? '' : s).replace(/\|/g, ' ').replace(/\s+/g, ' ').trim());
   }
-  // 已读黄标/预合成绿线只在 AI 朗读面板显示：其他面板正文保持干净，
-  // 并且直接跳过整章句子的归一化+包含匹配。手机首屏曾因反复做这些计算而卡顿。
+  // 语音标记（预合成下划线 + 已读黄标）的可见性：
+  // - 桌面端：只在 AI 朗读面板显示，其他面板正文保持干净。
+  // - 手机端：从朗读点「阅读」回正文仍显示（voiceMarks=1），已在正文再点「阅读」
+  //   退出朗读则清掉（voiceMarks=0 + ttsExited=1），既不留标记也不做整章归一化占性能。
+  // 手机首屏未进朗读时 voiceMarks 未置 1 → 不显示、不扫描，避免卡顿。
   function marksVisible() {
     if (document.body && document.body.dataset.ttsExited === '1') return false;
-    return !document.body || document.body.dataset.panel === 'ai';
+    if (!document.body) return true;
+    if (document.body.dataset.mobileView) return document.body.dataset.voiceMarks === '1';
+    return document.body.dataset.panel === 'ai';
   }
   function applyPrebuiltDone(root, texts) {
     if (!root) return;
@@ -895,6 +1081,7 @@
       root.querySelectorAll('.tts-unit.pb-done').forEach(el => el.classList.remove('pb-done'));
       return;
     }
+    if (!texts && !(prebuiltDoneTexts && prebuiltDoneTexts.length)) return;
     // 清单在 setPrebuiltDone 里已归一化过，这里直接复用；只有显式传 texts 时才重算。
     const list = texts ? texts.map(normPb).filter(Boolean) : (prebuiltDoneTexts || []);
     const exact = new Set(list);
@@ -914,34 +1101,54 @@
       else el.classList.remove('pb-done');
     });
   }
-  function setPrebuiltDone(texts) {
-    prebuiltDoneTexts = (texts || []).map(normPb).filter(Boolean);
-    // 立即刷新当前可见正文（TXT/PDF 在主文档，EPUB 在 iframe）
+  function prebuiltRoots() {
     const roots = [];
     const main = document.getElementById('content');
     if (main) roots.push(main);
     if (main) Array.prototype.forEach.call(main.querySelectorAll('iframe'), f => {
-      // contentDocument 是 iframe DOM 元素的属性，不是函数。曾误写成 f.contentDocument()，
-      // TypeError 被 catch 吞掉，EPUB 的 iframe 文档从未进入 roots —— 首次打开时
-      // setPrebuiltDone 刷不到 iframe 里的句子，预合成下划线要切章重绘才出现。
       try { if (f.contentDocument) roots.push(f.contentDocument); } catch (e) { /* ignore */ }
     });
+    return roots;
+  }
+  // 清单在后台读到时先归一化缓存，不碰 DOM：手机从朗读回正文的卡顿大头就是
+  // 在切页瞬间同步归一化几千句。缓存好后 reapplyPrebuiltDone 只按缓存重套 class。
+  function setPrebuiltDone(texts, background) {
+    prebuiltDoneTexts = (texts || []).map(normPb).filter(Boolean);
+    if (background) return;
+    const roots = prebuiltRoots();
+    // 非朗读面板不显示绿线，但保留缓存集合——点句朗读和已读黄标都靠它。
+    if (!marksVisible()) {
+      roots.forEach(r => Array.prototype.forEach.call(
+        r.querySelectorAll('.tts-unit.pb-done'), el => el.classList.remove('pb-done')));
+      return;
+    }
     roots.forEach(r => applyPrebuiltDone(r));
+  }
+  function reapplyPrebuiltDone() {
+    if (!marksVisible() || !prebuiltDoneTexts.length) return;
+    prebuiltRoots().forEach(r => applyPrebuiltDone(r));
   }
 
   // 打开书籍或切换章节后，按持久化记录恢复已读荧光笔
-  function applyStoredReadMarks(meta, root, chapter) {
+  function applyStoredReadMarks(meta, root, chapter, toLocal) {
     if (!window.ReadMarks || !meta || !meta.id || !root) return;
-    if (!marksVisible()) {
-      root.querySelectorAll('.tts-unit.read').forEach(el => el.classList.remove('read'));
-      return;
-    }
+    // 先清掉旧黄标再按当前标记重画：清除「之后设为未读」后当前页要立刻生效，
+    // 不能等翻页重绘才消失（旧逻辑只加不清，删掉的标记仍留在 DOM 上）。
+    root.querySelectorAll('.tts-unit.read').forEach(el => el.classList.remove('read'));
+    if (!marksVisible()) return;
     const indices = window.ReadMarks.getChapter(meta.id, chapter);
+    // 建一次索引供本轮所有已读复用：不传 toLocal 的 TXT/PDF 也走索引，
+    // 文本匹配规则与逐句扫描完全一致（见 buildFindIndex/findUnitByText）。
+    const idx = buildFindIndex(root);
     let hit = 0;
     indices.forEach(rec => {
       // 兼容旧格式（纯数字 index）与新格式（{index, text}）
-      if (typeof rec === 'number') { markUnitRead(root, rec); hit++; }
-      else if (rec && typeof rec.index === 'number') { markUnitRead(root, rec.index, rec.text); hit++; }
+      if (typeof rec === 'number') {
+        markUnitRead(root, toLocal ? toLocal(rec) : rec, undefined, idx); hit++;
+      } else if (rec && typeof rec.index === 'number') {
+        const local = toLocal ? toLocal(rec.index, rec.text) : rec.index;
+        markUnitRead(root, local, rec.text, idx); hit++;
+      }
     });
     // 章节号兜底：已读按「章节号」存，书重新解析/目录变化/旧记录章节对不上时，
     // getChapter(当前章) 会落空，整批黄标消失（而预合成按文本匹配所以还在）。
@@ -951,11 +1158,26 @@
       const allTexts = window.ReadMarks.getAllTexts(meta.id);
       if (allTexts.length) {
         const norm = s => canonForMatch(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
-        const wanted = new Set(allTexts.map(norm).filter(Boolean));
-        const units = root.querySelectorAll('.tts-unit[data-tts]');
-        units.forEach(el => {
-          if (wanted.has(norm(el.textContent))) { el.classList.add('read'); el.classList.remove('active'); }
+        // 兜底只在「章节号对不上」时按文本找回黄标。短句、以及在不同章反复
+        // 出现的句子无法区分是不是真读过，一律不参与：否则另一章的已读会被
+        // 误套到本章没读过的句子上，还会被同步并集扩散、清不掉。
+        // 只有足够长且在全书已读记录里只出现一次的文本才可信。
+        const counts = new Map();
+        allTexts.forEach(t => {
+          const n = norm(t);
+          if (n.length >= 16) counts.set(n, (counts.get(n) || 0) + 1);
         });
+        const wanted = new Set();
+        counts.forEach((c, n) => { if (c === 1) wanted.add(n); });
+        if (wanted.size) {
+          const units = root.querySelectorAll('.tts-unit[data-tts]');
+          units.forEach(el => {
+            // 已读黄标与下划线严格关联：没音频的句子不划黄
+            if (wanted.has(norm(el.textContent)) && (!prebuiltDoneTexts.length || hasPrebuiltText(el.textContent))) {
+              el.classList.add('read');
+            }
+          });
+        }
       }
     }
   }
@@ -966,6 +1188,9 @@
   // 窗口宽度只决定一屏放一页还是两页，不改变分页结果。
   const PAGE_LINES = 26;        // 每页固定行数
   const PAGE_ASPECT = 0.74;     // 页宽 / 页高
+  // 滚动模式的虚拟页：TXT 没有 EPUB 那样的物理分页，按固定字数切页，
+  // 保证总页数与「从头按下一页到底」的次数一致（和 EPUB 同一口径）。
+  const SCROLL_CHARS_PER_PAGE = 1000;
 
   class TxtBook {
     constructor(meta, buffer) {
@@ -984,6 +1209,10 @@
       this.colWidth = 0;
       this.pagesPerView = 1;
       this.pageAdvance = 1;
+      // 滚动虚拟页缓存：字数分页数、每页在滚动容器里的落点；布局变化时重建。
+      this._virtualCounts = null;
+      this._virtualAnchors = null;
+      this._virtualForced = null;
     }
 
     // 解析缓存：key 含 规则版本 + 书ID + 文件大小，规则变更/文件替换自动失效。
@@ -1010,6 +1239,103 @@
           text: this.text, chapters: this.chapters
         })).catch(() => {});
       }
+    }
+
+    // 滚动虚拟页：只有 TXT 按字数切虚拟页；MOBI 暂沿用「一章一页」。
+    _useVirtualPages() { return this.type === 'txt'; }
+    _visibleChars(text) { return String(text || '').replace(/\s/g, '').length; }
+
+    _recomputeVirtualCounts() {
+      this._virtualCounts = (this.chapters || []).map(ch =>
+        Math.max(1, Math.ceil(this._visibleChars(ch && ch.text) / SCROLL_CHARS_PER_PAGE)));
+      this._virtualAnchors = null;
+      this._virtualForced = null;
+    }
+
+    _virtualChapterCount(index) {
+      if (!this._virtualCounts) this._recomputeVirtualCounts();
+      return (this._virtualCounts && this._virtualCounts[index]) || 1;
+    }
+
+    _virtualChapterBase(index) {
+      if (!this._virtualCounts) this._recomputeVirtualCounts();
+      let base = 0;
+      for (let i = 0; i < index && this._virtualCounts; i++) base += this._virtualCounts[i] || 1;
+      return base;
+    }
+
+    // 每个虚拟页在滚动容器里的落点（scrollTop）：按正文单元的字符位置插值，
+    // 「下一页」每次正好跨一个虚拟页并落在该页第一行，和 EPUB 物理页同一手感。
+    _virtualPageAnchors() {
+      if (this._virtualAnchors) return this._virtualAnchors;
+      const vp = this.viewport;
+      const container = this.container;
+      const count = this._virtualChapterCount(this.chapterIndex);
+      if (!vp || !container || count <= 1) {
+        this._virtualAnchors = [0];
+        return this._virtualAnchors;
+      }
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      const units = Array.from(container.querySelectorAll('.tts-unit'));
+      const vpTop = vp.getBoundingClientRect().top;
+      const now = vp.scrollTop;
+      const positions = units.map(el => {
+        const r = el.getBoundingClientRect();
+        return Math.max(0, r.top - vpTop + now);
+      });
+      const anchors = [0];
+      let ui = 0, before = 0;
+      for (let p = 1; p < count; p++) {
+        const target = p * SCROLL_CHARS_PER_PAGE;
+        while (ui < units.length && before + this._visibleChars(units[ui].textContent) <= target) {
+          before += this._visibleChars(units[ui].textContent);
+          ui++;
+        }
+        let y = maxScroll;
+        if (ui < units.length) {
+          const len = Math.max(1, this._visibleChars(units[ui].textContent));
+          const frac = Math.max(0, Math.min(0.95, (target - before) / len));
+          const top = positions[ui] || 0;
+          const next = (ui + 1 < positions.length && positions[ui + 1] > top)
+            ? positions[ui + 1] : top + 24;
+          y = top + frac * (next - top);
+        }
+        anchors.push(Math.max(0, Math.min(maxScroll, Math.round(y))));
+      }
+      // 最后一个虚拟页落到本章底部，页码才能走到 total/total。
+      anchors[count - 1] = maxScroll;
+      for (let i = 1; i < anchors.length; i++) {
+        if (anchors[i] <= anchors[i - 1] && anchors[i - 1] < maxScroll) {
+          anchors[i] = Math.min(maxScroll, anchors[i - 1] + 1);
+        }
+      }
+      this._virtualAnchors = anchors;
+      return anchors;
+    }
+
+    _virtualLocalPage() {
+      const count = this._virtualChapterCount(this.chapterIndex);
+      const anchors = this._virtualPageAnchors();
+      const vp = this.viewport;
+      if (!vp || !anchors.length) return 0;
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      if (maxScroll <= 2) return this._virtualForced == null ? 0 : Math.min(count - 1, this._virtualForced);
+      const st = vp.scrollTop;
+      let idx = 0;
+      for (let i = anchors.length - 1; i >= 0; i--) {
+        if (st + 2 >= anchors[i]) { idx = i; break; }
+      }
+      return Math.min(count - 1, idx);
+    }
+
+    _virtualTurnTo(index) {
+      const vp = this.viewport;
+      if (!vp) return;
+      const anchors = this._virtualPageAnchors();
+      const target = Math.max(0, Math.min(anchors.length - 1, index));
+      this._virtualForced = target;
+      vp.scrollTo({ top: anchors[target], behavior: 'auto' });
+      setTimeout(() => { if (this._virtualForced === target) this._virtualForced = null; }, 200);
     }
 
     mount(container) {
@@ -1039,6 +1365,7 @@
     }
 
     render() {
+      if (this._useVirtualPages()) this._recomputeVirtualCounts();
       const chapter = this.chapters[this.chapterIndex];
       const paragraphs = chapter.text.split(/\r?\n+/).map(p => p.trim()).filter(Boolean);
       let html = '<h2>' + escapeHtml(chapter.title) + '</h2>';
@@ -1064,10 +1391,13 @@
       this.applyLayout();
       applyStoredReadMarks(this.meta, this.container, this.chapterIndex);
       applyPrebuiltDone(this.container);
+      restoreActiveHighlight(this.container);
     }
 
     applyLayout() {
       if (!this.container) return;
+      // 字号/窗口/模式变化会改变正文坐标，虚拟页落点必须重算。
+      if (this._useVirtualPages()) { this._virtualAnchors = null; this._virtualForced = null; }
       if (this.mode === 'page') {
         this.viewport.style.overflowY = 'hidden';
         this.container.classList.add('page-mode');
@@ -1136,19 +1466,20 @@
         this.page = 0;
       }
       clearHighlights(this.container);
+      restoreActiveHighlight(this.container);
     }
 
     setMode(mode) {
       this.mode = mode;
       this._followDocTop = null; // 翻页/滚动切换后布局坐标完全不同
-      if (window.readerFollowLift) window.readerFollowLift(0); // 大框 padding 按模式重算
+      if (window.readerFollowReset) window.readerFollowReset(); // 大框 padding 按模式重算
       this.applyLayout();
     }
 
     async goToChapter(index) {
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       this.page = 0;
-      if (window.readerFollowLift) window.readerFollowLift(0); // 换章清掉上一章撑出的大框
+      if (window.readerFollowReset) window.readerFollowReset(); // 换章清掉上一章撑出的大框
       // 用户要求（所有格式）：点目录/切章一律从本章开头读，不按章记住上次读到哪。
       // 滚动模式切章必须先把 viewport 拉回顶部——否则 render() 换了正文但 scrollTop
       // 仍是上一章的值，点进旧章就直接落在旧位置（MOBI 复现：第2章滚到 1189，
@@ -1157,8 +1488,32 @@
       this.render();
     }
 
-    nextPage() { if (this.mode === 'page') this.goToPage(this.page + this.pageAdvance); else this.scrollBy(0.85); }
-    prevPage() { if (this.mode === 'page') this.goToPage(this.page - this.pageAdvance); else this.scrollBy(-0.85); }
+    nextPage() {
+      if (this.mode === 'page') { this.goToPage(this.page + this.pageAdvance); return; }
+      if (this._useVirtualPages()) {
+        this._virtualTurnTo(this._virtualLocalPage() + 1);
+        return;
+      }
+      const vp = this.viewport;
+      if (!vp) return;
+      const client = Math.max(80, vp.clientHeight || 400);
+      const max = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      const target = Math.min(max, (Math.floor(vp.scrollTop / client + 1e-6) + 1) * client);
+      if (target > vp.scrollTop + 2) vp.scrollTo({ top: target, behavior: 'smooth' });
+    }
+    prevPage() {
+      if (this.mode === 'page') { this.goToPage(this.page - this.pageAdvance); return; }
+      if (this._useVirtualPages()) {
+        this._virtualTurnTo(this._virtualLocalPage() - 1);
+        return;
+      }
+      const vp = this.viewport;
+      if (!vp) return;
+      const client = Math.max(80, vp.clientHeight || 400);
+      // 上一页直接回到前一屏最上面，不是先退到当前屏顶部。
+      const target = Math.max(0, (Math.floor(vp.scrollTop / client + 1e-6) - 1) * client);
+      if (target < vp.scrollTop - 2) vp.scrollTo({ top: target, behavior: 'smooth' });
+    }
     scrollBy(ratio) {
       if (!this.viewport) return;
       this.viewport.scrollBy({ top: this.viewport.clientHeight * ratio, behavior: 'smooth' });
@@ -1192,40 +1547,28 @@
       this._setMasks(true, groupLeft, Math.max(0, viewW - groupRight));
       this._maxPage = maxPage;
     }
-    getPageCount() { return this.pageCount; }
-    getCurrentPage() { return this.page + 1; }
+    getPageCount() { return this.mode === 'scroll' ? this._scrollPageCount() : this.pageCount; }
+    getCurrentPage() { return this.mode === 'scroll' ? this._scrollCurrentPage() : this.page + 1; }
 
-    // 按字符数估算全书页数：TXT/MOBI 滚动模式没有 epub.js 的 locations，
-    // 用每章正文长度换算「等效页」，让滚动模式也能显示全书进度。
-    _chapterLengths() {
-      if (this._chapLens && this._chapLens.length === this.chapters.length) return this._chapLens;
-      const CHARS_PER_PAGE = 700; // 与 EPUB 每 location 约 1200 字的量级相当
-      const lens = (this.chapters || []).map(ch => {
-        const t = (ch && ch.text) || '';
-        return Math.max(1, Math.ceil(t.length / CHARS_PER_PAGE));
-      });
-      this._chapLens = lens;
-      this._bookPageTotal = lens.reduce((a, b) => a + b, 0);
-      return lens;
+    // 滚动模式：TXT 每 1000 个可见字算一虚拟页，总页数=各章虚拟页数之和，
+    // 当前页=前面各章累计页数 + 本章当前虚拟页；MOBI 保持一章一页。
+    _scrollPageCount() {
+      if (!this._useVirtualPages()) return Math.max(1, (this.chapters || []).length);
+      if (!this._virtualCounts) this._recomputeVirtualCounts();
+      return Math.max(1, (this._virtualCounts || []).reduce((a, b) => a + b, 0));
+    }
+    _scrollCurrentPage() {
+      if (!this._useVirtualPages()) return Math.max(1, Math.min(this._scrollPageCount(), this.chapterIndex + 1));
+      return Math.max(1, Math.min(this._scrollPageCount(),
+        this._virtualChapterBase(this.chapterIndex) + this._virtualLocalPage() + 1));
     }
 
-    // 统一页码视图：滚动=全书口径（按字数估算），翻页=当前章口径（现成列分页）。
+    // 统一页码视图：滚动=全书口径（TXT 虚拟页 / MOBI 章节），翻页=当前章口径。
     getPageView() {
       if (this.mode === 'page') {
         return { current: Math.max(1, this.page + 1), total: Math.max(1, this.pageCount), scope: 'chapter' };
       }
-      const lens = this._chapterLengths();
-      const total = Math.max(1, this._bookPageTotal || 1);
-      // 本章滚动比例：viewport 已滚距离 / 可滚距离
-      let ratio = 0;
-      if (this.viewport) {
-        const max = Math.max(1, this.viewport.scrollHeight - this.viewport.clientHeight);
-        ratio = Math.max(0, Math.min(1, (this.viewport.scrollTop || 0) / max));
-      }
-      let before = 0;
-      for (let i = 0; i < this.chapterIndex && i < lens.length; i++) before += lens[i];
-      const cur = Math.max(1, Math.min(total, Math.round(before + ratio * (lens[this.chapterIndex] || 1))));
-      return { current: cur, total: total, scope: 'book' };
+      return { current: this._scrollCurrentPage(), total: this._scrollPageCount(), scope: 'book' };
     }
 
     async getUnits() { return this.units; }
@@ -1258,7 +1601,13 @@
     isAtEnd() {
       if (this.mode === 'page') return this.page >= (this._maxPage != null ? this._maxPage : this.pageCount - 1);
       const el = this.viewport;
-      return !el || el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+      if (!el) return true;
+      // TXT 到最后一个虚拟页（落点=本章底部）才算到头，保证一次按键只加一页。
+      if (this._useVirtualPages()) {
+        const count = this._virtualChapterCount(this.chapterIndex);
+        return this._virtualLocalPage() >= count - 1 && el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+      }
+      return el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
     }
 
     isAtStart() {
@@ -1278,6 +1627,7 @@
       const el = findUnitByText(this.container, index, text);
       if (!el) return;
       el.classList.add('active');
+      activeSpeechText = text || el.textContent || '';
       this._crossPages = null; // 每句重算：本句跨页分界（按播放进度提前翻页用）
       if (this.mode === 'page') {
         const style = getComputedStyle(this.container);
@@ -1293,25 +1643,29 @@
         this._crossFromPage = targetPage;
         this._crossBase = this.page;
       } else {
-        // 打开书籍恢复位置时用 instant，避免 smooth 动画与滚动位置恢复互相覆盖
+        // 朗读跟句一律瞬时定位：smooth 动画在连续换句时会落后一到两屏，
+        // 当前句就停在固定滞后位置而不是起读行；恢复位置也用 auto 更稳。
         const vp = this.viewport;
         if (vp && vp.clientHeight > 0) {
           const vr = vp.getBoundingClientRect(), er = el.getBoundingClientRect();
           const top = Math.max(0, Math.min(Math.max(0, vp.scrollHeight - vp.clientHeight), vp.scrollTop || 0));
-          const aim = Math.max(24, Math.min(vp.clientHeight * 0.5, vp.clientHeight - 60));
+          const rebase = !!window.__readerTtsRebase;
+          window.__readerTtsRebase = false;
           const next = followSentenceScroll({
             s: { top, max: Math.max(0, vp.scrollHeight - vp.clientHeight), client: vp.clientHeight },
-            rel: er.top - vr.top, elHeight: er.height, aim,
-            lift: window.__readerFollowLift || 0,
-            prevTop: this._followDocTop, prevChapter: this._followChapter,
-            chapter: this.chapterIndex, instant,
+            rel: er.top - vr.top, elHeight: er.height,
+            lift: window.__readerFollowLift || 0, head: window.__readerFollowHead || 0,
+            prevTop: this._followDocTop, prevRel: this._followRel, prevChapter: this._followChapter,
+            chapter: this.chapterIndex, instant, rebase,
             setTop: t => {
-              try { vp.scrollTo({ top: t, behavior: instant ? 'auto' : 'smooth' }); }
+              try { vp.scrollTo({ top: t, behavior: 'auto' }); }
               catch (e) { vp.scrollTop = t; }
             },
-            setLift: v => window.readerFollowLift(v)
+            setLift: v => window.readerFollowLift(v),
+            setHead: v => window.readerFollowHead(v)
           });
-          this._followDocTop = next.docTop;
+          this._followDocTop = next.anchored ? next.docTop : null;
+          this._followRel = next.rel;
           this._followChapter = next.chapter;
         } else {
           el.scrollIntoView({ block: 'center', behavior: instant ? 'auto' : 'smooth' });
@@ -1338,7 +1692,28 @@
     refreshReadMarks() { applyStoredReadMarks(this.meta, this.container, this.chapterIndex); }
 
     getLocationSync() {
-      return { chapter: this.chapterIndex, page: this.page, scrollTop: this.viewport ? this.viewport.scrollTop : 0 };
+      const loc = { chapter: this.chapterIndex, page: this.page, scrollTop: this.viewport ? this.viewport.scrollTop : 0 };
+      // 滚动模式给跨端跟随留句子锚点：像素 scrollTop 在两端宽度不同时对不上，
+      // 只靠它会跳到对方那一页的末尾。优先用当前蓝句，没在朗读就找视口顶上第一句。
+      if (this.mode === 'scroll' && this.viewport && this.container) {
+        const vr = this.viewport.getBoundingClientRect();
+        let el = this.container.querySelector('.tts-unit.active');
+        if (!el) {
+          const units = this.container.querySelectorAll('.tts-unit[data-tts]');
+          for (const u of units) {
+            if (u.getBoundingClientRect().bottom > vr.top + 2) { el = u; break; }
+          }
+        }
+        if (el) {
+          const er = el.getBoundingClientRect();
+          loc.anchor = {
+            text: String(el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80),
+            index: Number(el.dataset.tts) || 0,
+            offset: Math.round(er.top - vr.top)
+          };
+        }
+      }
+      return loc;
     }
 
     async getLocation() {
@@ -1349,8 +1724,15 @@
       if (!location) return;
       this.chapterIndex = Math.max(0, Math.min(location.chapter || 0, this.chapters.length - 1));
       this.render();
-      if (this.mode === 'page') this.goToPage(location.page || 0);
-      else this.viewport.scrollTop = location.scrollTop || 0;
+      if (this.mode === 'page') { this.goToPage(location.page || 0); return; }
+      let top = location.scrollTop || 0;
+      // 跨端跟随要求「第一行同一句」：按句子文本把锚点句顶到视口顶部，
+      // 不再直接用对方宽度的 scrollTop，避免落到下一页末尾那一段。
+      if (location.alignTop && location.anchor && this.container) {
+        const el = findUnitByText(this.container, location.anchor.index, location.anchor.text);
+        if (el) top = Math.max(0, Math.round(el.offsetTop));
+      }
+      this.viewport.scrollTop = top;
     }
 
     destroy() { this.container = null; this.viewport = null; }
@@ -1683,7 +2065,8 @@
             doc.addEventListener('keydown', e => {
               if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
               const t = e.target;
-              if (t && t.closest && t.closest('input, textarea, select, button, summary, a, [contenteditable="true"]')) return;
+              // 与主文档一致：只有真正要打字的地方才让开，按钮/链接上按空格也切朗读
+              if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]')) return;
               const k = String(e.key || '').toLowerCase();
               if (e.code === 'Space' || e.key === ' ') {
                 e.preventDefault();
@@ -1771,10 +2154,9 @@
         '.tts-unit.read{background:linear-gradient(transparent 52%,rgba(255,213,59,.45) 52%)!important;border-radius:2px!important;}' +
         '.tts-unit.pb-done{box-shadow:inset 0 -2px 0 rgba(16,185,129,.85)!important;border-radius:2px!important;}' +
         '.tts-unit.pb-done.active{background:rgba(90,150,255,.32)!important;box-shadow:0 0 0 1px rgba(90,150,255,.85),inset 0 -2px 0 rgba(16,185,129,.85)!important;}' +
-        (document.body && document.body.dataset.panel !== 'ai'
-          // 非朗读面板：黄标、预合成绿线都不显示，正文保持干净。
-          // applyPrebuiltDone/applyStoredReadMarks 已不再给非 AI 面板加 class，
-          // 这里再清 box-shadow 兜底，防止切面板瞬间残留的绿线闪一下。
+        (!marksVisible()
+          // 语音标记不可见时（桌面非 AI 面板 / 手机已退出朗读）：黄标、绿线都不显示。
+          // 手机朗读中点「阅读」回正文 voiceMarks=1，仍显示标记，这里不注入隐藏规则。
           // 朗读高亮(.active)的蓝框不受影响。
           ? '.tts-unit.read:not(.active){background:none!important;}' +
             '.tts-unit.pb-done:not(.active){box-shadow:none!important;}'
@@ -1892,7 +2274,7 @@
           try { if (window.readerOnUnitTap) window.readerOnUnitTap(event); } catch (e) { /* ignore */ }
         });
       }
-      applyStoredReadMarks(this.meta, doc, this.chapterIndex);
+      applyStoredReadMarks(this.meta, doc, this.chapterIndex, (i, t) => this.globalToLocalIndex(i, t));
       applyPrebuiltDone(doc);
       // 首次打开时 iframe 才注入 tts-unit，简体显示转换又要 replaceChild 重建节点，
       // 固定延迟赶不上大书/慢设备，表现为「刚进去已读黄标没有，切章回来才有」。
@@ -1921,7 +2303,7 @@
         try {
           const d = self.contentDocument();
           if (!d) return;
-          applyStoredReadMarks(self.meta, d, self.chapterIndex);
+          applyStoredReadMarks(self.meta, d, self.chapterIndex, (i, t) => self.globalToLocalIndex(i, t));
           applyPrebuiltDone(d);
         } catch (e) { /* ignore */ }
       });
@@ -1944,7 +2326,7 @@
         const doc = self.contentDocument();
         if (doc && doc.body && doc.body.querySelector('.tts-unit')) {
           try {
-            applyStoredReadMarks(self.meta, doc, self.chapterIndex);
+            applyStoredReadMarks(self.meta, doc, self.chapterIndex, (i, t) => self.globalToLocalIndex(i, t));
             applyPrebuiltDone(doc);
             self._watchReadMarks(doc);
           } catch (e) { /* ignore */ }
@@ -2030,7 +2412,7 @@
       if (mode === this.mode) return Promise.resolve();
       this.mode = mode;
       this._followDocTop = null; // 翻页/滚动切换后 iframe 布局坐标完全不同
-      if (window.readerFollowLift) window.readerFollowLift(0); // 重建 rendition 会换 host，清掉旧 padding
+      if (window.readerFollowReset) window.readerFollowReset(); // 重建 rendition 会换 host，清掉旧 padding
       // 尚未挂载时只记录模式，mount() 会按最新 mode 构建 rendition
       if (!this.container) return Promise.resolve();
       return this.rebuildRendition();
@@ -2126,8 +2508,27 @@
         // 优先按文本：简体重排会插入/删掉句子，index 对应的已不是原来那句，
         // 用 index 优先会把「另一句」拉到 offset，看着像位置越偏越远。
         // 文本是唯一稳定的身份；只有文本找不到（书被换掉）才退回 index。
-        const target = units.find(u => (u.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80) === anchor.text) ||
-          (anchor.index >= 0 && units[anchor.index]);
+        const norm = u => (u.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+        let target = units.find(u => norm(u) === anchor.text);
+        if (!target) {
+          // 繁简写法差异：原文与正文一个繁一个简，直接比字符串会失败。归一化后再比，
+          // 命中仍是「同一句」，可以安全用 index/位置校正。
+          if (anchor.text) {
+            const want = canonForMatch(anchor.text);
+            target = units.find(u => canonForMatch(norm(u)) === want);
+          }
+        }
+        if (!target) {
+          // 冷启动 display(cfi) 偶发落到书开头：此刻 DOM 里根本没有锚点句，
+          // 若盲用 units[anchor.index] 会命中「当前页同号、内容完全不同」的句子
+          // （实测把开头「各方赞誉」拉到目标 offset，进度被钉死章首）。
+          // 只有 index 那句归一化后与锚点文本一致才允许兜底（纯简繁/空白差异）；
+          // 否则返回 false，交给上层用保存的 scrollTop/ratio 顶住真实位置。
+          if (anchor.index >= 0 && units[anchor.index]) {
+            const byIdx = units[anchor.index];
+            if (!anchor.text || canonForMatch(norm(byIdx)) === canonForMatch(anchor.text)) target = byIdx;
+          }
+        }
         if (!target) return false;
         // 只操作真正的滚动容器。以前把 iframe 文档、外层 host、viewport 三层
         // 全改一遍，重排未定稿时三份 delta 会叠加，拖窗口时位置忽大忽小。
@@ -2419,7 +2820,7 @@
       this.chapterIndex = Math.max(0, Math.min(index, this.chapters.length - 1));
       this._followDocTop = null; // 换章后旧文档坐标失效
       window.__ttsFollowUntil = 0; // 换章要允许 epub.js 正常归零到新章开头
-      if (window.readerFollowLift) window.readerFollowLift(0); // 换章清掉上一章撑出的大框
+      if (window.readerFollowReset) window.readerFollowReset(); // 换章清掉上一章撑出的大框
       const href = this.chapters[this.chapterIndex].href;
       await this.safeDisplayHref(href);
       // 用户要求（所有格式）：点目录/切章从本章开头读，不按章记住位置。
@@ -2497,13 +2898,51 @@
       const s = this._scrollState();
       if (!s.el || s.max <= 2) return false;
       const client = Math.max(80, s.client || 400);
-      const remaining = dir > 0 ? (s.max - s.top) : s.top;
-      if (remaining < client * 0.5) return false;
+      // 上一页直接跳到前一页的最上沿；已经在这一屏的顶端才跨到相邻物理页/章。
+      // 下一页不足半屏才跨章。EPUB 章首有固有 padding，top<=16 视为已在页顶。
+      if (dir < 0 && s.top <= 16) return false;
+      if (dir > 0 && s.max - s.top < client * 0.5) return false;
       const target = dir > 0
         ? Math.min(s.max, (Math.floor(s.top / client + 1e-6) + 1) * client)
-        : Math.max(0, (Math.ceil(s.top / client - 1e-6) - 1) * client);
+        : Math.max(0, (Math.floor(s.top / client + 1e-6) - 1) * client);
       this._setScrollTop(s.el, target);
       return true;
+    }
+    // 跨到相邻物理页后 epub.js 默认停在页底或保留旧滚动位置，
+    // 看着像「点上一页没回到开头」。两个方向都归到页顶：先整体归零，
+    // 再按本页第一个文本单元校正，让第一个字真正贴在页顶（页内固有 padding
+    // 不算“开头”）。双 rAF 补位防止 epub.js 的异步渲染把归零冲掉。
+    scrollToSectionStart() {
+      const align = () => {
+        const s = this._scrollState();
+        if (!s || !s.el) return;
+        const doc = this.contentDocument();
+        const units = doc && doc.body
+          ? Array.prototype.slice.call(doc.querySelectorAll('.tts-unit')) : [];
+        if (!units.length) {
+          if (s.top > 1) this._setScrollProgrammatic(s.el, 0);
+          return;
+        }
+        const first = units[0];
+        const inIframe = s.el === doc.scrollingElement || s.el === doc.documentElement || s.el === doc.body;
+        let unitTop;
+        if (inIframe) {
+          unitTop = first.getBoundingClientRect().top;
+        } else {
+          const frame = this.container && this.container.querySelector('iframe');
+          if (!frame) {
+            if (s.top > 1) this._setScrollProgrammatic(s.el, 0);
+            return;
+          }
+          unitTop = frame.getBoundingClientRect().top - s.el.getBoundingClientRect().top +
+            first.getBoundingClientRect().top;
+        }
+        // 幂等：已经对齐就不再写滚动，避免和用户紧接着的滚轮/滑动抢位置。
+        const target = Math.max(0, Math.min(s.max, s.el.scrollTop + unitTop));
+        if (Math.abs(target - s.el.scrollTop) > 1) this._setScrollProgrammatic(s.el, target);
+      };
+      align();
+      requestAnimationFrame(() => requestAnimationFrame(align));
     }
     nextPage() {
       if (this.mode !== 'page') { this.scrollByPages(1); return; }
@@ -2532,36 +2971,33 @@
       try { this.syncChapter(); } catch (e) { /* ignore */ }
       return true;
     }
-    getPageCount() { return this.pageCount; }
-    getCurrentPage() {
-      if (this.mode !== 'page') {
-        const info = this._scrollPageInfo();
-        if (info) {
-          // 滚动模式全书页码只能用 locations 这一把尺子：
-          // 以前是「章首 location + 当前 spine 的像素屏数」，同一章在手机上屏数
-          // 远多于 location 数，滚到第 18 章 80/103，跨到下一章又跳回 71/103。
-          // 现在按当前 spine 在 locations 里的起点 + 滚动比例 × 该 spine 的
-          // location 页数换算，全程单调，且和翻页模式的 location 口径一致。
-          if (this._locationsReady && this._spineLocCounts && this._spineLocStarts) {
-            let href = this.currentHref;
-            if (!href && this.rendition && this.rendition.currentLocation) {
-              const loc = this.rendition.currentLocation();
-              href = loc && loc.start && loc.start.href;
-            }
-            const sp = this._spineIndexOfHref(href);
-            if (sp >= 0) {
-              const cnt = Math.max(1, this._spineLocCounts[sp] || 0);
-              const start = this._spineLocStarts[sp] || 0;
-              const ratio = info.state.max > 0
-                ? Math.max(0, Math.min(1, info.state.top / info.state.max)) : 0;
-              const page = start + Math.max(1, Math.round(ratio * cnt));
-              return Math.max(1, Math.min(this.pageCount, page));
-            }
-          }
-          // locations 还没生成时退回旧口径，保证打开瞬间页码也能动。
-          return Math.max(1, (this._scrollBasePage != null ? this._scrollBasePage : this.page) + info.page);
-        }
+    // 滚动模式的「页」= 一个 XHTML spine 物理文件。按钮「下一页」一次跨一个 spine，
+    // 所以总页数就是 spine 数、当前页就是当前 spine 序号：从头按到底的次数与总页数严格对应。
+    // 一个章没有额外物理页时，该章只占一个 spine，自然退化成「几个章就是几页」。
+    _physicalPageCount() {
+      return Math.max(1, (this._spineHrefs && this._spineHrefs.length) ||
+        ((this.book && this.book.spine && this.book.spine.spineItems) || []).length);
+    }
+    _physicalPageIndex() {
+      // 刚翻页瞬间缓存的 currentHref 可能还是上一页，优先实时读 rendition。
+      let href = '';
+      if (this.rendition && this.rendition.currentLocation) {
+        try {
+          const loc = this.rendition.currentLocation();
+          href = loc && loc.start && loc.start.href;
+        } catch (e) { /* ignore */ }
       }
+      if (!href) href = this.currentHref;
+      let sp = this._spineIndexOfHref(href);
+      if (sp < 0 && this._chapterSpine && this._chapterSpine.length) {
+        const alt = this._chapterSpine[this.chapterIndex];
+        if (typeof alt === 'number' && alt >= 0) sp = alt;
+      }
+      return Math.max(0, Math.min(this._physicalPageCount() - 1, sp < 0 ? 0 : sp));
+    }
+    getPageCount() { return this.mode === 'scroll' ? this._physicalPageCount() : this.pageCount; }
+    getCurrentPage() {
+      if (this.mode === 'scroll') return this._physicalPageIndex() + 1;
       return this.page + 1;
     }
 
@@ -2608,7 +3044,7 @@
     // 统一页码视图：滚动=全书口径，翻页=当前章口径。
     getPageView() {
       const globalCur = Math.max(1, this.getCurrentPage());
-      const globalTotal = Math.max(1, this.pageCount);
+      const globalTotal = Math.max(1, this.getPageCount());
       if (this.mode === 'page' && this._chapterPages && this._chapterPages.length) {
         const cp = this._chapterPages[this.chapterIndex];
         if (cp) {
@@ -2688,20 +3124,35 @@
         }
       }
       const canon = s => canonForMatch(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
-      const target = canon(text);
-      const guess = base >= 0 ? base + localIndex : localIndex;
-      // 先按文本在整章队列里精确找，重复文本选离页内序号推测最近的；
-      // 找不到再退回「当前页起点 + 页内序号」。这样即使翻页瞬间 href 没刷新也不会错位。
-      if (target) {
-        let best = -1, bestDist = Infinity;
-        for (let i = 0; i < units.length; i++) {
-          if (canon(units[i].text) !== target) continue;
-          const d = Math.abs(i - guess);
-          if (d < bestDist) { best = i; bestDist = d; }
-        }
-        if (best >= 0) return best;
+      // 定位只认「位置」，不靠文本反查：两句一模一样时，按文本找会把第二页那句
+      // 认成第一页那句（点它却从前面那句读起）。朗读队列本就是按正文 DOM 顺序搭的，
+      // 当前页只是它的一段，因此用「当前页 data-tts 的序号 + 本页在整章的起点」定位即可。
+      // base 拿不到（翻页瞬间 href 没刷新）时，才退回连续文本序列对齐，绝不全局按单句文本找。
+      if (base >= 0) {
+        return Math.max(0, Math.min(base + localIndex, units.length - 1));
       }
-      return Math.max(0, Math.min(guess, units.length - 1));
+      // href 没拿到：用当前页 DOM 的整段句子序列去队列里找唯一对齐位置。
+      // 是「整段顺序」而非「单句文本」，重复句也能分清哪一页。
+      try {
+        const doc = this.contentDocument();
+        if (doc && doc.body) {
+          const domTexts = Array.prototype.slice.call(doc.querySelectorAll('.tts-unit[data-tts]'))
+            .map(e => canon(e.textContent)).filter(Boolean);
+          if (domTexts.length) {
+            let found = -1;
+            for (let s = 0; s + domTexts.length <= units.length; s++) {
+              let ok = true;
+              for (let k = 0; k < domTexts.length; k++) {
+                if (canon(units[s + k].text) !== domTexts[k]) { ok = false; break; }
+              }
+              if (ok) { found = s; break; }
+            }
+            if (found >= 0) return Math.max(0, Math.min(found + localIndex, units.length - 1));
+          }
+        }
+      } catch (e) { /* ignore */ }
+      // 最后才用页内序号兜底；比按文本全局找更可预测（宁可差在同页，也不跳到别的页）。
+      return Math.max(0, Math.min(localIndex, units.length - 1));
     }
 
     findSelectionIndex() {
@@ -2854,6 +3305,7 @@
       const el = findUnitByText(doc, index, text);
       if (!el) return;
       el.classList.add('active');
+      activeSpeechText = text || el.textContent || '';
       this._crossPages = null;
       if (this.mode === 'page') {
         // epub.js 分页是把整章塞进 iframe、用 CSS columns 横向分栏，翻页靠外层
@@ -2897,23 +3349,26 @@
             scale = (de && frameRect.height) ? frameRect.height / (de.clientHeight || 1) : 1;
             rel = frameRect.top + elRect.top * scale - hostRect.top;
           }
-          const aim = Math.max(24, Math.min(s.client * 0.28, s.client - 60));
           // iframe 换了（跨 spine 页 / 简繁重建）时旧文档坐标失效，必须回固定位置重来
           if (this._followDoc !== doc) { this._followDocTop = null; this._followDoc = doc; }
+          const rebase = !!window.__readerTtsRebase;
+          window.__readerTtsRebase = false;
           const next = followSentenceScroll({
-            s, rel, elHeight: elRect.height * scale, aim,
-            lift: window.__readerFollowLift || 0,
-            prevTop: this._followDocTop, prevChapter: this._followChapter,
-            chapter: this.chapterIndex, instant,
+            s, rel, elHeight: elRect.height * scale,
+            lift: window.__readerFollowLift || 0, head: window.__readerFollowHead || 0,
+            prevTop: this._followDocTop, prevRel: this._followRel, prevChapter: this._followChapter,
+            chapter: this.chapterIndex, instant, rebase,
             setTop: t => {
               // 跟句滚动前开启保护窗：epub.js 随后 setLayout 的 scrollTo(0) 会被
               // unlockIframes 里的包装忽略，不让刚滚到的位置弹回章首。
               window.__ttsFollowUntil = Date.now() + 2500;
               this._setScrollTop(s.el, t);
             },
-            setLift: v => window.readerFollowLift(v)
+            setLift: v => window.readerFollowLift(v),
+            setHead: v => window.readerFollowHead(v)
           });
-          this._followDocTop = next.docTop;
+          this._followDocTop = next.anchored ? next.docTop : null;
+          this._followRel = next.rel;
           this._followChapter = next.chapter;
         } else {
           el.scrollIntoView({ block: 'start', behavior: 'auto' });
@@ -2921,7 +3376,71 @@
       }
     }
 
-    markRead(index, text) { markUnitRead(this.contentDocument(), index, text); }
+    // 朗读队列用「整章序号」(0..N)，正文 DOM 的 data-tts 是「当前 spine 页内序号」。
+    // 一章跨多个 XHTML 时两者差一个 base（如当前页首句其实是整章第 955 句）。
+    // 标黄必须先把整章序号换算成页内序号，否则 findUnitByText 会把黄标贴到当前页
+    // 同号的另一句上（用户看到「没读的地方冒黄标、读过的反而没标」）。
+    markRead(index, text) {
+      const doc = this.contentDocument();
+      const local = this.globalToLocalIndex ? this.globalToLocalIndex(index, text) : index;
+      markUnitRead(doc, local, text);
+    }
+
+    // 整章序号 → 当前页 data-tts 序号：用当前页 DOM 首句文本在整章队列里定位 base。
+    // 文本对不上（当前页还没渲染/简繁差异）时返回原值，交给 findUnitByText 的文本匹配兜底。
+    // 性能：applyStoredReadMarks 会对「每一条已读记录」调用本方法，一章几百句时
+    // 若每次都线性扫整章 units 找文本(base 又扫一遍)，就是 几百×几千 次 canon 比较，
+    // 切章/切面板/后台同步重绘黄标时表现为明显卡顿。按 units 数组引用缓存 canon→序号
+    // 映射、按当前 iframe 文档缓存 base：units/doc 不变时两条换算都降为 O(1)。
+    globalToLocalIndex(globalIndex, text) {
+      if (!Number.isFinite(globalIndex)) return globalIndex;
+      const doc = this.contentDocument();
+      if (!doc) return globalIndex;
+      const units = (this._chapterUnits && this._chapterUnits.length) ? this._chapterUnits : (this.units || []);
+      if (!units.length) return globalIndex;
+      const canon = s => canonForMatch(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
+      // 缓存键用数组/文档引用，不用序号：章切换会换 units，spine 翻页会换 iframe doc，
+      // 引用一变就自动重建；同章同页反复调用直接命中。
+      if (!this._gilCache || this._gilCache.units !== units) {
+        const map = new Map();
+        for (let i = 0; i < units.length; i++) {
+          const k = canon(units[i].text);
+          if (k && !map.has(k)) map.set(k, i);
+        }
+        this._gilCache = { units, doc: null, base: -1, map };
+      }
+      const cache = this._gilCache;
+      if (cache.doc !== doc) {
+        const first = doc.querySelector('.tts-unit[data-tts="0"]');
+        const t = first ? canon(first.textContent) : '';
+        cache.base = t && cache.map.has(t) ? cache.map.get(t) : -1;
+        cache.doc = doc;
+      }
+      const target = canon(text);
+      // 有精确文本时，直接在整章队列里找这句的整章序号，再减当前页 base
+      if (target && cache.map.has(target)) {
+        const i = cache.map.get(target);
+        return cache.base >= 0 ? Math.max(0, i - cache.base) : globalIndex;
+      }
+      const base = cache.base;
+      return base >= 0 ? Math.max(0, globalIndex - base) : globalIndex;
+    }
+
+    // 当前页 data-tts=0 那句对应整章队列里的序号（base）。
+    _currentPageBase() {
+      const doc = this.contentDocument();
+      if (!doc) return -1;
+      const first = doc.querySelector('.tts-unit[data-tts="0"]');
+      if (!first) return -1;
+      const canon = s => canonForMatch(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
+      const t = canon(first.textContent);
+      if (!t) return -1;
+      const units = (this._chapterUnits && this._chapterUnits.length) ? this._chapterUnits : (this.units || []);
+      for (let i = 0; i < units.length; i++) {
+        if (canon(units[i].text) === t) return i;
+      }
+      return -1;
+    }
 
     // EPUB 的「页」是 .epub-container 的横向 scrollLeft（一页宽 = clientWidth），
     // 与 TXT 的 locations 全局页码体系不同，所以不走 pageForRatio/goToPage，
@@ -2943,7 +3462,7 @@
     pageForRatio() { return null; }
 
     // 后台同步后只重放黄标，不重渲染章节、不改 iframe 滚动位置。
-    refreshReadMarks() { applyStoredReadMarks(this.meta, this.contentDocument(), this.chapterIndex); }
+    refreshReadMarks() { applyStoredReadMarks(this.meta, this.contentDocument(), this.chapterIndex, (i, t) => this.globalToLocalIndex(i, t)); }
 
     // 预合成清单是异步读取的：setPrebuiltDone 只刷「调用那一刻」的 iframe，
     // 之后 EPUB 位置恢复/简体重建会换掉文档，把刚加的 .pb-done 冲掉。
@@ -2958,7 +3477,7 @@
       if (!doc) return;
       this.applyTheme();
       try {
-        applyStoredReadMarks(this.meta, doc, this.chapterIndex);
+        applyStoredReadMarks(this.meta, doc, this.chapterIndex, (i, t) => this.globalToLocalIndex(i, t));
         applyPrebuiltDone(doc);
       } catch (e) { /* ignore */ }
     }
@@ -3176,8 +3695,11 @@
     }
 
     prevPage() {
-      if (this.viewport && this.viewport.scrollTop > 20) {
-        this.viewport.scrollBy({ top: -this.viewport.clientHeight * 0.85, behavior: 'smooth' });
+      const vp = this.viewport;
+      if (vp && vp.scrollTop > 20) {
+        const client = Math.max(80, vp.clientHeight || 400);
+        const target = Math.max(0, (Math.floor(vp.scrollTop / client + 1e-6) - 1) * client);
+        vp.scrollTo({ top: target, behavior: 'smooth' });
       } else if (this.page > 1) {
         this.goToChapter(this.page - 2);
       }
@@ -3300,9 +3822,12 @@
         const holder = unit && this.holders[unit.page];
         if (holder) holder.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
+      // PDF 没有统一的 highlight 清蓝入口：读完的句子不再自己清 active，
+      // 这里换句时统一清掉旧蓝，避免整章句子越读越蓝。
+      clearHighlights(this.container);
       // PDF 的文字层按当前朗读文本定位，避免索引错位划到上一句
       const el = findUnitByText(this.container, index, text);
-      if (el) el.classList.add('active');
+      if (el) { el.classList.add('active'); activeSpeechText = text || el.textContent || ''; }
     }
 
     // PDF 每句绑定单个渲染页，不跨页，无需按播放进度翻页。
@@ -3350,6 +3875,12 @@
       this.mobi = null;
       this.chapters = [];
     }
+
+    // MOBI 的封面页/章内多页口径还没定，先保持原来的「一章一页」，
+    // 不能让 TXT 的字数虚拟分页顺带改到 MOBI。
+    _useVirtualPages() { return false; }
+    _scrollPageCount() { return Math.max(1, (this.chapters || []).length); }
+    _scrollCurrentPage() { return Math.max(1, Math.min(this._scrollPageCount(), this.chapterIndex + 1)); }
 
     async init() {
       // 用普通 script 加载的 bundle（window.MobiParser），而不是动态 import .mjs：
@@ -3555,7 +4086,8 @@
 
   window.ReadAdapters = {
     TxtBook, EpubBook, PdfBook, MobiBook,
-    setPrebuiltDone, applyPrebuiltDone, liftDarkText, measureSentencePages,
+    setPrebuiltDone, reapplyPrebuiltDone, applyPrebuiltDone, hasPrebuiltText, liftDarkText, measureSentencePages,
+    followSentenceScroll, // 诊断钩子：朗读跟句定位的唯一入口，测试可直接喂状态验证落点
     decodeText, splitChapters, normalizeEpubHref, blobToDataUrl,
     imageSizeFromDataUrl, normalizeContent,
     create(meta, buffer) {

@@ -169,41 +169,60 @@ window.Prebuilt = (function () {
   // 关键：模糊匹配必须限制长度差。旧清单可能有「小标题+整段正文」被拼成一条
   // 超长音频（MOBI/EPUB 用 textContent 取句导致），若不限长度，短标题句和正文
   // 句会同时命中这一条，朗读时整段被读两遍。宁可回退实时合成，也不能错配。
+  // 结果缓存：老清单没有 chapter 元数据时，目录徽标/章节表要逐章逐句匹配，
+  // 一句 miss 就遍历全部 textEntries（实测 800 章书每次点目录 3000+ 次遍历、
+  // 120ms 长任务）。同一句文本在同一份清单下结果恒定，缓存后第二次起近乎零耗时。
+  const hashResultCache = new Map();
+  let hashResultOwner = '';
   function hashForText(bookId, voice, text) {
-    if (!textMap || textMapOwner !== (bookId || '') + '|' + (voice || '')) return null;
+    const owner = (bookId || '') + '|' + (voice || '');
+    if (hashResultOwner !== owner) { hashResultCache.clear(); hashResultOwner = owner; }
+    if (!textMap || textMapOwner !== owner) return null;
     const t = normMatch(text);
     if (!t) return null;
-    if (textMap[t]) return textMap[t];
-    const raw = norm(text);
-    if (raw !== t && textMap[raw]) return textMap[raw];
-    const tLen = coreLen(t);
-    // 旧清单把标题拼在正文前面：正文句常是整条文本的后缀。
-    // 先做后缀精确匹配（前缀不超过 40 字），比模糊包含更安全。
-    const tc = String(t).replace(/\s+/g, '');
-    if (tc.length >= 8) {
-      let suffixHash = null, prefixLen = Infinity;
-      for (let i = 0; i < textEntries.length; i += 1) {
-        const e = textEntries[i];
-        const ec = String(e.text).replace(/\s+/g, '');
-        if (!ec.endsWith(tc)) continue;
-        const n = ec.length - tc.length;
-        if (n <= 40 && n < prefixLen) { prefixLen = n; suffixHash = e.hash; }
+    const cached = hashResultCache.get(t);
+    if (cached !== undefined) return cached;
+    let result = null;
+    if (textMap[t]) result = textMap[t];
+    else {
+      const raw = norm(text);
+      if (raw !== t && textMap[raw]) result = textMap[raw];
+      else {
+        const tLen = coreLen(t);
+        // 旧清单把标题拼在正文前面：正文句常是整条文本的后缀。
+        // 先做后缀精确匹配（前缀不超过 40 字），比模糊包含更安全。
+        const tc = String(t).replace(/\s+/g, '');
+        if (tc.length >= 8) {
+          let suffixHash = null, prefixLen = Infinity;
+          for (let i = 0; i < textEntries.length; i += 1) {
+            const e = textEntries[i];
+            const ec = String(e.text).replace(/\s+/g, '');
+            if (!ec.endsWith(tc)) continue;
+            const n = ec.length - tc.length;
+            if (n <= 40 && n < prefixLen) { prefixLen = n; suffixHash = e.hash; }
+          }
+          if (suffixHash) result = suffixHash;
+        }
+        if (!result) {
+          let best = null, bestDiff = Infinity;
+          for (let i = 0; i < textEntries.length; i++) {
+            const e = textEntries[i];
+            const eLen = coreLen(e.text);
+            if (tLen < 4 || eLen < 4) continue;
+            // 长度相差超过 35% 视为不同句，避免小标题命中整段合并音频
+            if (Math.max(tLen, eLen) / Math.min(tLen, eLen) > 1.35) continue;
+            if (e.text.indexOf(t) >= 0 || t.indexOf(e.text) >= 0) {
+              const diff = Math.abs(eLen - tLen);
+              if (diff < bestDiff) { bestDiff = diff; best = e.hash; }
+            }
+          }
+          result = best;
+        }
       }
-      if (suffixHash) return suffixHash;
     }
-    let best = null, bestDiff = Infinity;
-    for (let i = 0; i < textEntries.length; i++) {
-      const e = textEntries[i];
-      const eLen = coreLen(e.text);
-      if (tLen < 4 || eLen < 4) continue;
-      // 长度相差超过 35% 视为不同句，避免小标题命中整段合并音频
-      if (Math.max(tLen, eLen) / Math.min(tLen, eLen) > 1.35) continue;
-      if (e.text.indexOf(t) >= 0 || t.indexOf(e.text) >= 0) {
-        const diff = Math.abs(eLen - tLen);
-        if (diff < bestDiff) { bestDiff = diff; best = e.hash; }
-      }
-    }
-    return best;
+    if (hashResultCache.size > 30000) hashResultCache.clear();
+    hashResultCache.set(t, result);
+    return result;
   }
 
   // 旧清单把「栏目/章名/1.小标题+正文」拼成一条音频：正文句命中这条音频时，
@@ -839,13 +858,25 @@ window.Prebuilt = (function () {
 
   // 合并清单里某 hash 的真实合成音色（用于 8766 回退取文件）。
   // 合并清单 entries[h].voices 或 voice 记着是用哪个音色合的，优先取第一个。
+  // 同一句被多个音色存过时选哪一份：优先用设置里当前选中的音色
+  //（实时合成存进去的音色也进 voices 数组、照常参与），没有就取清单里最早那条。
+  // '*' 是合并清单的占位值，不算真实音色。
+  function pickVoice(entry) {
+    const vs = ((entry && entry.voices) || ((entry && entry.voice) ? [entry.voice] : []) || [])
+      .filter(v => v && v !== '*');
+    let setting = '';
+    try { setting = String((window.Settings && Settings.get && Settings.get().ttsVoice) || ''); } catch (e) { /* ignore */ }
+    if (setting && vs.indexOf(setting) >= 0) return setting;
+    if (vs.length) return vs[0];
+    return setting;
+  }
   function audioVoiceForHash(bookId, voice, hash) {
     try {
       const m = indexedManifest;
       const e = (m && m.entries && m.entries[hash]) || null;
       if (!e) return voice && voice !== '*' ? voice : '';
       const vs = (e.voices || (e.voice ? [e.voice] : [])).filter(v => v && v !== '*');
-      if (vs.length) return vs[0];
+      if (vs.length) return pickVoice(e) || vs[0];
       return voice && voice !== '*' ? voice : '';
     } catch (e) { return voice && voice !== '*' ? voice : ''; }
   }
@@ -1050,11 +1081,24 @@ window.Prebuilt = (function () {
     try { localStorage.setItem(AUTO_META, JSON.stringify(obj)); } catch (e) { /* ignore */ }
   }
 
-  // 列出本机书架已有书的 id（自动下载只覆盖这些书，避免把电脑全部书的音频都拉下来）
-  async function localBookIds() {
-    if (!window.BookStore || !BookStore.listBooks) return new Set();
-    try { return new Set((await BookStore.listBooks()).map(b => b && b.id).filter(Boolean)); }
-    catch (e) { return new Set(); }
+  // 列出本机书架已有书：id -> 书名。自动下载只覆盖这些书（避免把电脑全部书的音频都拉下来），
+  // 通知里的书名也优先取这里的名字，保证和书架显示一致。
+  async function localBookMap() {
+    if (!window.BookStore || !BookStore.listBooks) return new Map();
+    try { return new Map((await BookStore.listBooks()).filter(b => b && b.id).map(b => [b.id, String(b.name || '')])); }
+    catch (e) { return new Map(); }
+  }
+
+  // 通知里只显示简短书名：本机书架有名字就用它；否则把「书名 -- 作者 -- 年份 -- 出版社 -- 哈希 -- 站点」
+  // 这种 Anna's Archive 文件名砍到首段，别把整串原始文件名端出来。
+  function briefBookName(bookId, rawName, localMap) {
+    const localName = localMap && localMap.get(bookId);
+    // 书架上的名字已经是探测过的干净名，直接首段截取即可，不再跑 cleanName
+    // （它会把「大败局(Ⅰ+II 修订版 共2册)」里的「修订版」括号当广告尾巴删掉）。
+    if (localName) return String(localName).split(/\s+--\s+/)[0].trim() || String(localName);
+    let s = String(rawName || '').trim().split(/\s+--\s+/)[0].trim();
+    if (window.BookTitle && BookTitle.cleanName) s = BookTitle.cleanName(s);
+    return s || '新书';
   }
 
   // 扫描电脑端预合成，本机没这本书就先拉书（限量），再把新增音频增量下载到本机。
@@ -1074,7 +1118,8 @@ window.Prebuilt = (function () {
       const data = await resp.json();
       const remote = (data && data.books) || [];
       out.scanned = remote.length;
-      const mine = await localBookIds();
+      const localMap = await localBookMap();
+      const mine = new Set(localMap.keys());
       const meta = readAutoMeta();
       let metaChanged = false;
 
@@ -1098,7 +1143,7 @@ window.Prebuilt = (function () {
           if (!rb || out.newBooks >= bookCap) continue;
           try {
             if (window.Sync && Sync.downloadBook) {
-              notice('book', { name: rb.name || b.bookName || '' });
+              notice('book', { name: briefBookName(b.bookId, rb.name || b.bookName, localMap) });
               const saved = await Sync.downloadBook(rb);
               if (saved && saved.id) { mine.add(b.bookId); out.newBooks += 1; }
             }
@@ -1124,7 +1169,7 @@ window.Prebuilt = (function () {
         if (!pending.length) continue;
         if (!noticeStarted) {
           noticeStarted = true;
-          notice('start', { count: pending.length, name: b.bookName || '' });
+          notice('start', { count: pending.length, name: briefBookName(b.bookId, b.bookName, localMap) });
         }
         out.books += 1;
         const entries = pending.map(h => ({ hash: h, text: textByHash[h] || '',
@@ -1178,6 +1223,6 @@ window.Prebuilt = (function () {
     manifestBytes, formatBytes, formatLabel, fixBlobType, localInfo,
     autoDownload, autoEnabled, setAutoEnabled,
     remoteVoice, rememberVoice, resolvedVoice,
-    loadedVoice, loadedSource, localVoice, localManifest
+    loadedVoice, loadedSource, localVoice, localManifest, pickVoice
   };
 })();

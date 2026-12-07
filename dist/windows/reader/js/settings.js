@@ -21,7 +21,7 @@ window.Settings = (function () {
     // 正文繁体转简体显示（双端通用，重新打开书籍生效）
     simplifiedChinese: false,
     ttsEngine: 'auto',
-    ttsVoice: '18',
+    ttsVoice: 'gpt_cn_manbo',
     rate: 100,
     pitch: 100,
     // 每种音色各自记住的朗读语速：{ [voiceId]: rate }。系统默认音色用空字符串作 key。

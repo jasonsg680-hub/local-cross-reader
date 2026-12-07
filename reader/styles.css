@@ -243,19 +243,21 @@ body.sidebar-hidden #sidebar { display: none; }
 
 .panel { display: none; flex: 1; flex-direction: column; min-height: 0; padding: 10px 12px 14px; overflow: hidden; }
 .panel.active { display: flex; }
-/* AI 面板整体不滚动：控制区固定，展开的折叠块由 JS 给内容区算好高度，
-   块内 .details-body 自己滚动——标题像「举牌子」停在上方，内容不会穿到标题底下。 */
-.panel[data-panel="ai"] { overflow-y: hidden; }
-/* 朗读控制区固定在面板顶部：滚动预合成长列表时按钮、倍速条始终可见 */
+/* AI 面板整体可滚动：展开的折叠块内容区给到面板剩余的完整高度（不再按展开数平分），
+   单块展开能一直撑到面板底部；多块同时展开时面板整体滚动承载，标题吸顶保持可见。 */
+.panel[data-panel="ai"] { overflow: hidden; padding-top: 0; }
+/* 下半部分独立滚动区：上方朗读控制固定不滚，只有预合成/朗读设置在这一块里滚。
+   这样展开的按钮不会再被下方滚上来的章节列表钻到背后、停在原地盖住内容。 */
+.ai-scroll-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
+/* 朗读控制区固定在面板顶部：滚动预合成长列表时按钮、倍速条始终可见。
+   面板顶部 padding 挪到这一层自身，免得滚动内容从 sticky 上方那条缝钻出来
+   压在活动提示条上（手机截图里出现过章节文字冒到顶部上面）。 */
 .ai-sticky-top {
-  position: sticky; top: 0; z-index: 20;
+  flex: 0 0 auto; position: sticky; top: 0; z-index: 20;
   background: var(--panel);
-  padding-bottom: 6px; margin-bottom: 2px;
+  padding-top: 8px; padding-bottom: 6px; margin-bottom: 2px;
   box-shadow: 0 6px 8px -6px rgba(0,0,0,.45);
 }
-/* AI 面板顶部控制区紧凑化：把这些行距收紧，避免占掉侧栏 1/4 */
-.panel[data-panel="ai"] .panel-head { margin: 2px 0 6px; }
-
 /* 当前活动提示条：常驻在朗读控制标签上方，收起时也能看到「现在在干什么」。
    预合成显示 N/M 句，实时朗读显示加载引擎 / 正在读哪一句。 */
 .ai-activity-bar {
@@ -301,7 +303,7 @@ body.sidebar-hidden #sidebar { display: none; }
 }
 .ai-current-detail.is-open { display: block; }
 /* 大字：已缓存/已读取几句（预合成 vs 实时合成分开写）；小字：正在处理哪一句 */
-.ai-current-detail .detail-count { font-size: 15px; font-weight: 600; line-height: 1.25; color: var(--text); }
+.ai-current-detail .detail-count { font-size: 15px; font-weight: 600; line-height: 1.25; color: var(--text); white-space: pre-line; }
 .ai-current-detail .detail-sentence {
   margin-top: 3px; padding-top: 4px; border-top: 1px solid var(--border);
   font-size: 11px; line-height: 1.4; color: var(--muted);
@@ -340,8 +342,13 @@ body.sidebar-hidden #sidebar { display: none; }
 .list-item .item-main { flex: 1; min-width: 0; }
 .list-item .item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-item .item-sub { color: var(--muted); font-size: 11px; margin-top: 3px; }
-.list-item .item-action { color: var(--accent); font-size: 12px; background: transparent; border: none; }
+.list-item .item-action { color: var(--accent); font-size: 12px; background: transparent; border: none; padding: 4px 2px; white-space: nowrap; }
+.list-item .item-action:disabled { opacity: .6; cursor: default; }
 .list-item .item-action.danger { color: var(--danger, #e06c75); margin-left: 8px; }
+.book-title-input {
+  flex: 1; min-width: 0; background: var(--bg); color: var(--text);
+  border: 1px solid var(--accent); border-radius: 6px; padding: 4px 6px; font-size: 13px;
+}
 .item-index { color: var(--muted); font-size: 11px; min-width: 24px; }
 
 #reader { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
@@ -417,6 +424,24 @@ body[data-reader-mode="scroll"] #content.epub-content {
   padding-top: 0;
   padding-bottom: 0;
 }
+/* 末尾抬升（大框）：TXT/MOBI 的正文是 absolute inset:0，给 #viewport 加 padding 撑不开滚动
+   高度，必须在正文尾部用伪元素真正撑高，最后几句才能继续顶到起读位置。高度由 readerFollowLift
+   按 --lift-h 写入；EPUB 走 .epub-container 的 padding-bottom，不给正文加（iframe 高度不变）。 */
+#content:not(.epub-content)::after {
+  content: "";
+  display: block;
+  height: var(--lift-h, 0px);
+  pointer-events: none;
+}
+/* 起读留白（大框顶部）：朗读时第一行也要能落到固定起读线，否则开头几句贴着视口顶部
+   每句爬一个行高，看着像"固定位置有偏差"。只在朗读期间由 readerFollowHead 写入高度，
+   停止朗读清零后正文回到真实高度，滚轮全程原生。 */
+#content:not(.epub-content)::before {
+  content: "";
+  display: block;
+  height: var(--head-h, 0px);
+  pointer-events: none;
+}
 /* 末尾抬升走滚动容器 padding-bottom（readerFollowLift），滚轮全程原生。 */
 #content.epub-content iframe { width: 100%; height: 100%; border: 0; }
 
@@ -432,6 +457,20 @@ body[data-reader-mode="scroll"] #content.epub-content {
 #reader-footer { display: none !important; }
 
 .settings-group { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; min-height: 0; }
+/* 控件与说明的间距全站统一 6px：朗读设置的地址框、通用设置的重启按钮都属于这套。 */
+:root { --desc-gap: 6px; }
+/* 通用设置末尾：重启按钮和说明留 6px，下面再接版本号。 */
+.panel[data-panel="general"] .settings-group.restart-group { gap: var(--desc-gap); margin-top: 12px; }
+.panel[data-panel="general"] .settings-group.version-group { margin-top: 12px; }
+/* 说明统一在控件下方、间距统一 6px，不再按各自面板的 margin 叠加。
+   原来显存说明是 group gap 12px + margin 2px = 14px，重启是 4px，两边对不上；
+   现在显存组 gap 直接改 6px、说明 margin 归零，和重启组口径一致。 */
+.panel[data-panel="general"] .settings-group.vram-group { gap: var(--desc-gap); }
+.panel[data-panel="general"] .restart-group .hint,
+.panel[data-panel="general"] .settings-group > .check + .hint { margin-top: 0; }
+/* 朗读设置的地址/Key 输入框：说明文字移到输入框下面，间距与「选中句之后设为未读」一致 6px。 */
+.settings-group label.stack { gap: var(--desc-gap); }
+.settings-group label.stack .hint { margin-top: 0; }
 .settings-group label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .settings-group label.stack input { width: 100%; }
 .settings-group select, .settings-group input[type="text"] {
@@ -439,6 +478,28 @@ body[data-reader-mode="scroll"] #content.epub-content {
   border-radius: 7px; padding: 7px 8px; font-size: 13px;
 }
 .settings-group input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+/* 音色下拉：原生 select 只作显示按钮，点开用挂在 body 上的限高浮层（最多 10 行，再多内部滚动） */
+.voice-select { cursor: pointer; }
+.voice-select.is-open { border-color: var(--accent); }
+.voice-menu {
+  position: fixed; z-index: 9999; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+}
+.voice-menu-item {
+  padding: 7px 9px; line-height: 20px; min-height: 20px; border-radius: 5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; font-size: 13px;
+}
+.voice-menu-item:hover { background: var(--hover, rgba(255,255,255,.08)); }
+.voice-menu-item.selected { color: var(--accent); background: var(--hover, rgba(255,255,255,.06)); }
+/* 音色分组标题：组间一条分隔线 + 淡底色，深浅主题都走现有变量 */
+.voice-menu-group {
+  margin: 6px 4px 3px; padding: 5px 5px 4px; font-size: 11px; letter-spacing: .04em;
+  color: var(--muted); background: var(--hover, rgba(255,255,255,.06));
+  border-top: 1px solid var(--border); border-radius: 4px;
+}
+.voice-menu-group:first-child { margin-top: 0; border-top: 0; }
 .val { color: var(--accent); float: right; }
 
 /* 预合成参数（音色/模型、语速）：手机远程也用这一组，选项直接从电脑读取 */
@@ -477,6 +538,17 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .speed-control-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .speed-control input[type="range"] { width: 100%; accent-color: var(--accent); }
 .speed-control .val, .speed-float .val { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 倍速滑块中间的原点标记：一条细竖线，标出默认 1x 的位置，方便对照/复位。
+   半透明 + pointer-events:none，不挡拖动；桌面/手机面板/悬浮调速窗三处共用。 */
+.rate-slider { position: relative; display: block; width: 100%; }
+.rate-slider::after {
+  content: ''; position: absolute; left: 50%; top: 50%;
+  width: 2px; height: 13px; margin-left: -1px; margin-top: -6px;
+  background: var(--muted); opacity: .55; border-radius: 1px;
+  pointer-events: none;
+}
+.rate-slider input[type="range"] { display: block; width: 100%; }
+.speed-float-row .rate-slider { flex: 1; min-width: 0; width: auto; }
 .speed-float { display: none; }
 /* 复制菜单：右上角「⧉」按钮弹出，让用户选复制本屏还是本章（电脑/手机通用） */
 .copy-float { display: none; }
@@ -535,15 +607,14 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .spoken-item.current { border-color: var(--accent); background: var(--accent-soft); }
 .spoken-item .spoken-index { color: var(--muted); margin-right: 6px; font-size: 11px; }
 
-/* 「举牌子」布局：summary 固定在自己那块内容上方，
-   下面的 .details-body 有独立滚动条（高度由 JS 按面板剩余空间算好），
-   内容滚到顶就停住，不会钻到标题底下被盖住。 */
+/* 内容完整展开：展开的块按自身内容高度撑开，不再困在固定高度的小框里滚；
+   面板整体滚动承载，标题 sticky 吸在控制区下方（举牌子）。 */
 .panel[data-panel="ai"] details { flex: 0 0 auto; min-height: 0; }
 .panel[data-panel="ai"] details > .details-body {
-  max-height: var(--ai-body-h, 320px);
-  overflow-y: auto; min-height: 0;
+  max-height: none;
+  overflow-y: visible; min-height: 0;
 }
-.tts-settings { flex: 0 0 auto; max-height: none; overflow: hidden; margin: 8px 0; }
+.tts-settings { flex: 0 0 auto; max-height: none; overflow: visible; margin: 8px 0; }
 .tts-settings[open] { flex: 0 0 auto; }
 .tts-settings .settings-group { overflow: visible; }
 
@@ -553,7 +624,7 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .panel[data-panel="ai"] details.prebuilt-block,
 .panel[data-panel="ai"] details.tts-settings {
   border: 1px solid var(--border); border-radius: 8px;
-  background: var(--panel); overflow: hidden; padding: 0;
+  background: var(--panel); overflow: visible; padding: 0;
 }
 .panel[data-panel="ai"] details > summary.fold-summary {
   display: flex; align-items: center; gap: 8px;
@@ -570,13 +641,25 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .panel[data-panel="ai"] details[open] > summary.fold-summary { border-bottom-color: var(--border); }
 .fold-summary .badge { margin-left: auto; flex: 0 0 auto; white-space: nowrap; }
 
-/* 折叠块标题：像头顶举的牌子，固定在自己那块内容的上方；
-   滚动只发生在 .details-body 内，标题下面不会有任何文字钻过去被遮住。 */
+/* 折叠块标题：像头顶举的牌子，停在内容上方，不会有文字钻到标题底下被遮住。 */
 .panel[data-panel="ai"] details > summary {
   background: var(--panel);
   padding-top: 8px;
   margin-top: -1px;
   box-shadow: 0 1px 0 var(--border), 0 6px 6px -6px rgba(0, 0, 0, .5);
+}
+/* 下方两个长块（预合成 / 朗读设置）在自己的 .ai-scroll-body 里滚动，
+   标题吸在滚动区顶部（即顶部朗读控制区正下方），滚动时一直可见、绝不会钻到按钮背后。
+   只对「展开中的块」吸顶：手风琴展开 A 时 B 收起，若收起块的标题也 sticky，
+   滚动到交界处两个标题会叠在同一 top 上（用户看到的「标签重叠」）。 */
+.panel[data-panel="ai"] details.prebuilt-block[open] > summary.fold-summary,
+.panel[data-panel="ai"] details.tts-settings[open] > summary.fold-summary {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  /* 必须有不透明底：展开的正文滚上来时会钻到吸顶标题背后，
+     没有底色就能透过标题看到内容，看着像标题没浮起来、内容戳了出来。 */
+  background: var(--panel);
 }
 
 .sync-row { display: flex; gap: 8px; margin-top: 8px; }
@@ -707,6 +790,26 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .settings-group label.cap-disabled { opacity: .55; }
 .cap-hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
 .cap-hint.cap-ok { color: var(--accent); }
+/* 语速/音调：标题与数字同一行，数字贴右边；滑块独占下面整行。
+   原来 label 是竖排 flex + 数字 float:right（竖排里失效），数字掉到标题下面一行。 */
+.settings-group label#row-set-rate,
+.settings-group label#row-set-pitch {
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center;
+  column-gap: var(--sp-2); row-gap: 4px;
+}
+.settings-group label#row-set-rate .val,
+.settings-group label#row-set-pitch .val {
+  float: none; margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.settings-group label#row-set-rate input[type="range"],
+.settings-group label#row-set-pitch input[type="range"] { flex: 1 1 100%; }
+.settings-group label#row-set-rate .cap-hint,
+.settings-group label#row-set-pitch .cap-hint { flex: 1 1 100%; }
+
+/* 「当前句之后设为未读」：按钮独占一行，说明另起一行，间距跟其他设置项一致 */
+.unread-after-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.unread-after-row .mini-btn { flex: 0 0 auto; }
+.unread-after-row .hint { margin-top: 0; }
 
 /* ---- 预合成章节范围选择（点选 / 拖动连选 / 全选） ---- */
 .chapter-picker { margin: 8px 0; }
@@ -767,14 +870,22 @@ body[data-reader-mode="scroll"] #content.epub-content {
 .mini-btn.danger { color: var(--danger, #e06c75); border-color: var(--danger, #e06c75); }
 
 /* ---- 手机端 App 布局（桌面端不显示底部导航） ---- */
-/* 已读黄标、预合成绿线都只在「AI朗读」页面显示，其他面板正文保持干净。
-   class 本身由 applyStoredReadMarks/applyPrebuiltDone 在非 AI 面板移除，
-   这里再用 CSS 兜底，防止切面板瞬间残留的标记闪一下；朗读高亮(.active)不受影响。 */
-body:not([data-panel="ai"]) #content .tts-unit.read:not(.active) {
+/* 语音标记（已读黄标 + 预合成绿线）显示规则：
+   桌面端只在「AI朗读」面板显示；手机端朗读中点「阅读」回正文仍保留显示
+   （data-voice-marks=1），已在正文再点「阅读」退出朗读则隐藏（voice-marks 清空 + ttsExited=1）。
+   朗读高亮(.active)不受影响。data-tts-exited=1 一律隐藏，防止退出后残留闪一下。 */
+body:not([data-panel="ai"]):not([data-voice-marks="1"]) #content .tts-unit.read:not(.active) {
   background: none !important;
 }
-body:not([data-panel="ai"]) #content .tts-unit.read:not(.active),
-body:not([data-panel="ai"]) #content .tts-unit.pb-done:not(.active) {
+body:not([data-panel="ai"]):not([data-voice-marks="1"]) #content .tts-unit.read:not(.active),
+body:not([data-panel="ai"]):not([data-voice-marks="1"]) #content .tts-unit.pb-done:not(.active) {
+  box-shadow: none !important;
+}
+body[data-tts-exited="1"] #content .tts-unit.read:not(.active) {
+  background: none !important;
+}
+body[data-tts-exited="1"] #content .tts-unit.read:not(.active),
+body[data-tts-exited="1"] #content .tts-unit.pb-done:not(.active) {
   box-shadow: none !important;
 }
 
@@ -1051,14 +1162,16 @@ body:not([data-panel="ai"]) #content .tts-unit.pb-done:not(.active) {
 .update-ghost { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
 .update-primary.hidden { display: none; }
 
-/* 语音模型入口（Windows 壳专属，安卓端 win-only 默认隐藏） */
+/* 语音模型入口（Windows 壳专属，安卓端 win-only 默认隐藏）
+   间距统一交给父级 .settings-group 的 gap，不再各自 margin+padding+border 叠加；
+   两条入口因此上下间隔一致，不再一条紧一条松。 */
 .model-manager-entry {
-  display: none; align-items: center; gap: 8px; margin-top: 8px;
-  padding-top: 8px; border-top: 1px solid var(--border);
+  display: none; align-items: center; gap: var(--sp-2);
+  margin: 0; padding: 0; border: 0;
 }
 .model-manager-entry.win-visible { display: flex; }
-.model-manager-entry .mini-btn { flex: 1; }
-.model-manager-entry .badge { white-space: nowrap; }
+.model-manager-entry .mini-btn { flex: 0 0 auto; }
+.model-manager-entry .badge { margin-left: auto; white-space: nowrap; }
 
 /* 模型下载器覆盖层：软件内弹出，内嵌本地下载管理器（127.0.0.1:9897） */
 .mm-overlay {

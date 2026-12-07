@@ -95,8 +95,6 @@
     <div class="row"><span class="name">主服务 8765</span><span class="val" id="s-main">查询中…</span></div>
     <div class="row"><span class="name">语音服务 8766</span><span class="val" id="s-tts">查询中…</span></div>
     <div class="row"><span class="name">GPT 音色端口</span><span class="val" id="s-gpt">查询中…</span></div>
-    <div class="row"><span class="name">当前模型</span><span class="val" id="s-model">—</span></div>
-    <div class="row"><span class="name">采样率 / 说话人</span><span class="val" id="s-rate">—</span></div>
     <div class="row"><span class="name">引擎状态</span><span class="val" id="s-engine">—</span></div>
   </div>
 
@@ -126,6 +124,7 @@
   } catch (e) { document.body.dataset.theme = 'dark'; }
 
   var $ = function (id) { return document.getElementById(id); };
+  var svcInfo = null;
 
   function statusHtml(up, detail) {
     var cls = up ? 'up' : 'down';
@@ -134,27 +133,29 @@
       (detail ? ' <span style="color:var(--muted)">' + detail + '</span>' : '');
   }
 
-  function renderServices(d) {
-    if (!d || !d.services) {
-      $('s-main').innerHTML = statusHtml(false, '无法连接 8765');
-      $('s-tts').innerHTML = statusHtml(false);
-      $('s-gpt').innerHTML = statusHtml(false);
-      return;
-    }
-    var sv = d.services;
-    $('s-main').innerHTML = statusHtml(!!(sv.main && sv.main.up), sv.main && sv.main.address ? '局域网 ' + sv.main.address : '');
-    $('s-tts').innerHTML = statusHtml(!!(sv.tts && sv.tts.up));
-    var g = (sv.gpt && sv.gpt.ports) || {};
-    var ports = [{ p: '9880', label: '零样本池', on: g['9880'] }, { p: '9881', label: '零样本池', on: g['9881'] },
-      { p: '9882', label: '零样本池', on: g['9882'] }, { p: '9883', label: '诗歌剧v4', on: g['9883'] }];
-    var alive = ports.filter(function (x) { return x.on; });
+  // 端口与引擎状态直接读 8766 /health：8765 的聚合接口只探 9880~9883，
+  // 新加的 v2pp 音色（9884~9899）永远显示未运行；且它串行探端口要 10 秒，
+  // 读 /health 的 1.5 秒超时也会让引擎信息变空、误显示「空闲」。
+  function renderServices(info, e) {
+    e = e || {};
+    var addr = info && info.addresses && info.addresses[0];
+    // 能打开这个页面就说明 8765 活着，不必再走慢聚合接口。
+    $('s-main').innerHTML = statusHtml(true, addr ? '局域网 ' + addr : '');
+    $('s-tts').innerHTML = statusHtml(!!e.ok);
+    var ports = e.gptPortsReady || {};
+    var voicePorts = e.gptVoicePorts || {};
+    var names = e.gptVoiceNames || {};
+    var alive = Object.keys(ports).filter(function (p) { return !!ports[p]; });
+    var labels = alive.map(function (p) {
+      var label = '';
+      Object.keys(voicePorts).forEach(function (v) {
+        if (String(voicePorts[v]) === p) label = names[v] || v;
+      });
+      return p + (label ? '(' + label + ')' : '');
+    });
     $('s-gpt').innerHTML = statusHtml(alive.length > 0,
-      alive.length ? alive.map(function (x) { return x.p + '(' + x.label + ')'; }).join('、') : '按需加载中');
+      alive.length ? labels.join('、') : '按需加载中');
 
-    var e = d.engine || {};
-    $('s-model').textContent = e.model || '—';
-    $('s-rate').textContent = (e.sampleRate ? e.sampleRate + ' Hz' : '—') +
-      (e.speakers ? ' / ' + e.speakers + ' 说话人' : '');
     var eng = [];
     if (e.gptLoading) eng.push('<span class="warn">引擎加载中…</span>');
     else if (e.gptReady || e.gptV4Ready) eng.push('就绪');
@@ -250,10 +251,15 @@
   }
 
   function load() {
-    fetch('/api/services/status', { cache: 'no-store' })
+    fetch('/api/info', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
-      .then(renderServices)
-      .catch(function () { renderServices(null); });
+      .then(function (d) { svcInfo = d; return d; })
+      .catch(function () { return null; });
+
+    fetch('http://127.0.0.1:8766/health', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (h) { renderServices(svcInfo, h); })
+      .catch(function () { renderServices(svcInfo, null); });
 
     fetch('http://127.0.0.1:8766/live/status', { cache: 'no-store' })
       .then(function (r) { return r.json(); })

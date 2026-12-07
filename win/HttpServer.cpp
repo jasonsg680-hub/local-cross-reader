@@ -46,6 +46,19 @@ std::string UrlDecode(const std::string& s) {
     return out;
 }
 
+// 从请求路径的 query 里取一个参数值。
+std::string QueryParam(const std::string& path, const char* key) {
+    size_t q = path.find('?');
+    if (q == std::string::npos) return std::string();
+    std::string qs = path.substr(q + 1);
+    std::string pat = std::string(key) + "=";
+    size_t p = qs.find(pat);
+    if (p == std::string::npos) return std::string();
+    p += pat.size();
+    size_t e = qs.find('&', p);
+    return UrlDecode(e == std::string::npos ? qs.substr(p) : qs.substr(p, e - p));
+}
+
 std::string JsonEscape(const std::string& s) {
     std::string out;
     for (char c : s) {
@@ -92,6 +105,405 @@ unsigned long long JsonGetNumber(const std::string& json, const char* key) {
         ++p;
     }
     return value;
+}
+
+// ---- state.json 按字段合并（不引第三方 JSON 库，只处理顶层结构）----
+// 取对象里某个 key 的原始值片段（含引号/大括号），缺失返回空串。
+std::string JsonValueOf(const std::string& obj, const char* key) {
+    std::string pattern = std::string("\"") + key + "\"";
+    size_t p = obj.find(pattern);
+    if (p == std::string::npos) return std::string();
+    p = obj.find(':', p + pattern.size());
+    if (p == std::string::npos) return std::string();
+    ++p;
+    while (p < obj.size() && (obj[p] == ' ' || obj[p] == '\t' || obj[p] == '\r' || obj[p] == '\n')) ++p;
+    if (p >= obj.size()) return std::string();
+    size_t s = p;
+    char open = obj[p];
+    if (open == '{' || open == '[') {
+        char close = open == '{' ? '}' : ']';
+        int depth = 0; bool inStr = false; bool esc = false;
+        for (; p < obj.size(); ++p) {
+            char c = obj[p];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == open) ++depth;
+            else if (c == close) { if (--depth == 0) { ++p; break; } }
+        }
+    } else if (open == '"') {
+        bool esc = false;
+        ++p;
+        for (; p < obj.size(); ++p) {
+            if (esc) { esc = false; continue; }
+            if (obj[p] == '\\') { esc = true; continue; }
+            if (obj[p] == '"') { ++p; break; }
+        }
+    } else {
+        while (p < obj.size() && obj[p] != ',' && obj[p] != '}') ++p;
+    }
+    return obj.substr(s, p - s);
+}
+
+// 拆分对象的一层子项：返回 {key -> 原始值片段}。只切一层，内部整体保留。
+std::map<std::string, std::string> JsonObjectItems(const std::string& obj) {
+    std::map<std::string, std::string> out;
+    if (obj.size() < 2 || obj[0] != '{') return out;
+    size_t p = 1;
+    while (p < obj.size()) {
+        while (p < obj.size() && (obj[p] == ' ' || obj[p] == ',' || obj[p] == '\r' || obj[p] == '\n' || obj[p] == '\t')) ++p;
+        if (p >= obj.size() || obj[p] == '}') break;
+        if (obj[p] != '"') break;
+        size_t ks = ++p;
+        bool esc = false;
+        for (; p < obj.size(); ++p) {
+            if (esc) { esc = false; continue; }
+            if (obj[p] == '\\') { esc = true; continue; }
+            if (obj[p] == '"') break;
+        }
+        std::string key = obj.substr(ks, p - ks);
+        ++p;
+        size_t colon = obj.find(':', p);
+        if (colon == std::string::npos) break;
+        p = colon + 1;
+        while (p < obj.size() && (obj[p] == ' ' || obj[p] == '\t')) ++p;
+        size_t vs = p;
+        if (p < obj.size() && (obj[p] == '{' || obj[p] == '[')) {
+            char open = obj[p], close = open == '{' ? '}' : ']';
+            int depth = 0; bool inStr = false; bool esc2 = false;
+            for (; p < obj.size(); ++p) {
+                char c = obj[p];
+                if (inStr) {
+                    if (esc2) esc2 = false;
+                    else if (c == '\\') esc2 = true;
+                    else if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') inStr = true;
+                else if (c == open) ++depth;
+                else if (c == close) { if (--depth == 0) { ++p; break; } }
+            }
+        } else if (p < obj.size() && obj[p] == '"') {
+            bool esc2 = false; ++p;
+            for (; p < obj.size(); ++p) {
+                if (esc2) { esc2 = false; continue; }
+                if (obj[p] == '\\') { esc2 = true; continue; }
+                if (obj[p] == '"') { ++p; break; }
+            }
+        } else {
+            while (p < obj.size() && obj[p] != ',' && obj[p] != '}') ++p;
+        }
+        out[key] = obj.substr(vs, p - vs);
+    }
+    return out;
+}
+
+// 从一条记录里取「最后真实操作时间」，与前端 sync.js 的 stamp 一致。
+double JsonStamp(const std::string& item) {
+    const char* keys[] = { "actAt", "updatedAt", "time", "at" };
+    for (const char* k : keys) {
+        std::string v = JsonValueOf(item, k);
+        if (!v.empty() && (v[0] == '-' || (v[0] >= '0' && v[0] <= '9'))) {
+            return atof(v.c_str());
+        }
+    }
+    return 0;
+}
+
+// 按 key 合并对象字段；同 key 取时间戳较新的一条。
+std::string MergeObjectField(const std::string& oldVal, const std::string& newVal) {
+    std::map<std::string, std::string> merged = JsonObjectItems(oldVal);
+    std::map<std::string, std::string> incoming = JsonObjectItems(newVal);
+    for (const auto& kv : incoming) {
+        auto it = merged.find(kv.first);
+        if (it == merged.end() || JsonStamp(kv.second) >= JsonStamp(it->second)) {
+            merged[kv.first] = kv.second;
+        }
+    }
+    std::string out = "{";
+    bool first = true;
+    for (const auto& kv : merged) {
+        if (!first) out += ",";
+        first = false;
+        out += "\"" + JsonEscape(kv.first) + "\":" + kv.second;
+    }
+    out += "}";
+    return out;
+}
+
+// 合并 history / infoBlocks 这类数组。
+// 去重键优先用 idKey（history 用 id、屏蔽墓碑用 id），没有该字段的记录用整条
+// 原始 JSON 当键——infoBlocks.blocks 只有 scope/category/reason 没有 id，
+// 若按「无 id 就跳过去重」处理，每轮合并都会累加一遍、把 state 撑大几百倍。
+std::string MergeArrayField(const std::string& oldVal, const std::string& newVal, const char* idKey) {
+    if (oldVal.empty()) return newVal;
+    if (newVal.empty()) return oldVal;
+    std::map<std::string, std::string> byKey;
+    auto collect = [&](const std::string& arr) {
+        // 只切顶层数组的一层元素
+        size_t p = arr.find('[');
+        if (p == std::string::npos) return;
+        ++p;
+        while (p < arr.size()) {
+            while (p < arr.size() && (arr[p] == ' ' || arr[p] == ',' || arr[p] == '\r' || arr[p] == '\n')) ++p;
+            if (p >= arr.size() || arr[p] == ']') break;
+            size_t s = p;
+            if (arr[p] == '{') {
+                int depth = 0; bool inStr = false; bool esc = false;
+                for (; p < arr.size(); ++p) {
+                    char c = arr[p];
+                    if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+                    if (c == '"') inStr = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') { if (--depth == 0) { ++p; break; } }
+                }
+            } else if (arr[p] == '"') {
+                bool esc = false; ++p;
+                for (; p < arr.size(); ++p) { if (esc) { esc = false; continue; } if (arr[p] == '\\') { esc = true; continue; } if (arr[p] == '"') { ++p; break; } }
+            } else {
+                while (p < arr.size() && arr[p] != ',' && arr[p] != ']') ++p;
+            }
+            std::string item = arr.substr(s, p - s);
+            std::string id = idKey && *idKey ? JsonValueOf(item, idKey) : std::string();
+            std::string key;
+            if (!id.empty()) {
+                key = std::string("id:") + id;
+            } else if (idKey && !*idKey) {
+                // idKey 传空串表示用消息屏蔽的业务键，与前端 blockId 一致
+                std::string scope = JsonValueOf(item, "scope");
+                std::string category = JsonValueOf(item, "category");
+                std::string reason = scope == "\"reason\"" ? JsonValueOf(item, "reason") : std::string();
+                key = "blk:" + scope + "|" + category + "|" + reason;
+            } else {
+                key = item;  // 兜底：无 id 字段的记录用整条内容去重
+            }
+            auto it = byKey.find(key);
+            if (it == byKey.end() || JsonStamp(item) >= JsonStamp(it->second)) byKey[key] = item;
+        }
+    };
+    collect(oldVal);
+    collect(newVal);
+    std::string out = "[";
+    bool first = true;
+    for (const auto& kv : byKey) { if (!first) out += ","; first = false; out += kv.second; }
+    out += "]";
+    return out;
+}
+
+// 把对象里某个字段的值整体替换（值可为对象/数组/标量）；字段不存在则追加到末尾。
+static void ReplaceJsonField(std::string& obj, const char* key, const std::string& value) {
+    std::string pattern = std::string("\"") + key + "\"";
+    size_t cp = obj.find(pattern);
+    if (cp != std::string::npos) {
+        size_t colon = obj.find(':', cp + pattern.size());
+        if (colon == std::string::npos) return;
+        size_t vs = colon + 1;
+        while (vs < obj.size() && (obj[vs] == ' ' || obj[vs] == '\t' || obj[vs] == '\r' || obj[vs] == '\n')) ++vs;
+        size_t ve = vs;
+        if (ve < obj.size() && (obj[ve] == '{' || obj[ve] == '[')) {
+            char open = obj[ve], close = open == '{' ? '}' : ']';
+            int depth = 0; bool inStr = false, esc = false;
+            for (; ve < obj.size(); ++ve) {
+                char c = obj[ve];
+                if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+                if (c == '"') inStr = true;
+                else if (c == open) ++depth;
+                else if (c == close) { if (--depth == 0) { ++ve; break; } }
+            }
+        } else {
+            while (ve < obj.size() && obj[ve] != ',' && obj[ve] != '}') ++ve;
+        }
+        obj = obj.substr(0, vs) + value + obj.substr(ve);
+    } else if (obj.size() >= 2 && obj[obj.size() - 1] == '}') {
+        obj = obj.substr(0, obj.size() - 1) + ",\"" + key + "\":" + value + "}";
+    }
+}
+
+// 合并 cutoffs 数组：按 chapter:index 去重、at 取新的，与前端 ReadMarks.importAll 一致。
+// 旧端只认单条 cutoff、推回的快照不带 cutoffs；若不从两份原始数据做并集，
+// 另一端继续朗读推来的新快照（按书整份取新）就会把本机多次「之后设为未读」冲掉。
+static std::string MergeCutoffsArray(const std::string& oldVal, const std::string& newVal) {
+    bool oldNone = oldVal.empty() || oldVal == "null";
+    bool newNone = newVal.empty() || newVal == "null";
+    if (oldNone && newNone) return std::string("[]");
+    if (oldNone) return newVal;
+    if (newNone) return oldVal;
+    std::map<std::string, std::string> byKey;
+    auto unquote = [](std::string v) {
+        if (v.size() >= 2 && v[0] == '"' && v[v.size() - 1] == '"') return v.substr(1, v.size() - 2);
+        return v;
+    };
+    auto collect = [&](const std::string& arr) {
+        size_t p = arr.find('[');
+        if (p == std::string::npos) return;
+        ++p;
+        while (p < arr.size()) {
+            while (p < arr.size() && (arr[p] == ' ' || arr[p] == ',' || arr[p] == '\r' || arr[p] == '\n')) ++p;
+            if (p >= arr.size() || arr[p] == ']') break;
+            size_t s = p;
+            if (arr[p] == '{') {
+                int depth = 0; bool inStr = false, esc = false;
+                for (; p < arr.size(); ++p) {
+                    char c = arr[p];
+                    if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+                    if (c == '"') inStr = true;
+                    else if (c == '{') ++depth;
+                    else if (c == '}') { if (--depth == 0) { ++p; break; } }
+                }
+            } else {
+                while (p < arr.size() && arr[p] != ',' && arr[p] != ']') ++p;
+            }
+            std::string item = arr.substr(s, p - s);
+            std::string key = unquote(JsonValueOf(item, "chapter")) + ":" + unquote(JsonValueOf(item, "index"));
+            auto it = byKey.find(key);
+            if (it == byKey.end() || JsonStamp(item) >= JsonStamp(it->second)) byKey[key] = item;
+        }
+    };
+    collect(oldVal);
+    collect(newVal);
+    std::string out = "[";
+    bool first = true;
+    for (const auto& kv : byKey) { if (!first) out += ","; first = false; out += kv.second; }
+    out += "]";
+    return out;
+}
+
+// 合并 readmarks：先按书取 updatedAt 新的整份，再把「清除水位」单独取新。
+// 单条 cutoff 保底兼容旧端；cutoffs 数组按 ch:index 并集，保证多次「之后设为未读」
+// 不会被另一端继续朗读推来的无水位旧快照冲掉（黄标复活）。
+std::string MergeReadMarksField(const std::string& oldVal, const std::string& newVal) {
+    std::string merged = MergeObjectField(oldVal, newVal);
+    auto oldItems = JsonObjectItems(oldVal);
+    auto newItems = JsonObjectItems(newVal);
+    auto outItems = JsonObjectItems(merged);
+    bool changed = false;
+    for (auto& kv : outItems) {
+        const std::string& bookId = kv.first;
+        std::string obj = kv.second;
+        bool objChanged = false;
+        // 单条 cutoff：取 at 新的，兼容只认单条的旧端。
+        std::string bestCut;
+        double bestAt = 0;
+        auto pick = [&](const std::map<std::string, std::string>& items) {
+            auto it = items.find(bookId);
+            if (it == items.end()) return;
+            std::string c = JsonValueOf(it->second, "cutoff");
+            if (c.empty() || c == "null") return;
+            double at = atof(JsonValueOf(c, "at").c_str());
+            if (bestCut.empty() || at >= bestAt) { bestCut = c; bestAt = at; }
+        };
+        pick(oldItems);
+        pick(newItems);
+        if (!bestCut.empty() && JsonValueOf(obj, "cutoff") != bestCut) {
+            ReplaceJsonField(obj, "cutoff", bestCut);
+            objChanged = true;
+        }
+        // cutoffs 数组：必须从「两份原始快照」取并集，不能从 merged 取
+        // （merged 已按书取了新整份，可能已丢掉旧那份的水位）。
+        auto oi = oldItems.find(bookId), ni = newItems.find(bookId);
+        std::string oldArr = oi == oldItems.end() ? std::string() : JsonValueOf(oi->second, "cutoffs");
+        std::string newArr = ni == newItems.end() ? std::string() : JsonValueOf(ni->second, "cutoffs");
+        if (!oldArr.empty() || !newArr.empty()) {
+            std::string mergedArr = MergeCutoffsArray(oldArr, newArr);
+            if (JsonValueOf(obj, "cutoffs") != mergedArr) {
+                ReplaceJsonField(obj, "cutoffs", mergedArr);
+                objChanged = true;
+            }
+        }
+        if (objChanged) { kv.second = obj; changed = true; }
+    }
+    if (!changed) return merged;
+    std::string out = "{";
+    bool first = true;
+    for (const auto& kv : outItems) {
+        if (!first) out += ",";
+        first = false;
+        out += "\"" + JsonEscape(kv.first) + "\":" + kv.second;
+    }
+    out += "}";
+    return out;
+}
+
+// 把磁盘现状与某端推来的快照合并，结果不丢任一侧的更新。
+std::string MergeStateJson(const std::string& oldJson, const std::string& newJson) {
+    std::map<std::string, std::string> merged = JsonObjectItems(oldJson);
+    std::map<std::string, std::string> incoming = JsonObjectItems(newJson);
+    if (incoming.empty()) return oldJson;
+    // 进度 / 书签 / 删除墓碑 / 按书设置：按书合并，取 actAt/updatedAt 新的
+    const char* mapKeys[] = { "progress", "bookmarks", "deleted", "bookSettings" };
+    for (const char* k : mapKeys) {
+        auto it = incoming.find(k);
+        if (it == incoming.end()) continue;
+        auto cur = merged.find(k);
+        merged[k] = (cur == merged.end()) ? it->second : MergeObjectField(cur->second, it->second);
+    }
+    // 已读标记：按书取新的整份，但清除水位 cutoff 单独按 at 取新，
+    // 免得另一端继续朗读推来的旧快照把「之后设为未读」冲掉。
+    {
+        auto it = incoming.find("readmarks");
+        if (it != incoming.end()) {
+            auto cur = merged.find("readmarks");
+            merged["readmarks"] = (cur == merged.end())
+                ? it->second : MergeReadMarksField(cur->second, it->second);
+        }
+    }
+    // 历史按 id 去重取新（记录里有 id，不是 bookId）
+    {
+        auto it = incoming.find("history");
+        if (it != incoming.end()) {
+            auto cur = merged.find("history");
+            merged["history"] = (cur == merged.end()) ? it->second : MergeArrayField(cur->second, it->second, "id");
+        }
+    }
+    // 消息屏蔽规则：blocks 用「scope|category|reason」做标识（与前端 blockId 一致），
+    // deleted 用 id。blocks 记录没有 id，用整条 JSON 当键会因字段顺序差异重复累加。
+    {
+        auto it = incoming.find("infoBlocks");
+        if (it != incoming.end() && !it->second.empty() && it->second != "null") {
+            auto cur = merged.find("infoBlocks");
+            std::string ob = cur == merged.end() ? std::string("{}") : cur->second;
+            std::string nb = it->second;
+            std::string blocks = MergeArrayField(JsonValueOf(ob, "blocks"), JsonValueOf(nb, "blocks"), "");
+            std::string dels = MergeArrayField(JsonValueOf(ob, "deleted"), JsonValueOf(nb, "deleted"), "id");
+            merged["infoBlocks"] = std::string("{\"blocks\":") + blocks + ",\"deleted\":" + dels + "}";
+        }
+    }
+    // settings：新快照 settingsUpdatedAt 更大才采用
+    {
+        auto it = incoming.find("settingsUpdatedAt");
+        double nt = it == incoming.end() ? 0 : atof(it->second.c_str());
+        auto ct = merged.find("settingsUpdatedAt");
+        double ot = ct == merged.end() ? 0 : atof(ct->second.c_str());
+        if (nt > ot) {
+            auto s = incoming.find("settings");
+            if (s != incoming.end()) merged["settings"] = s->second;
+            merged["settingsUpdatedAt"] = it->second;
+        }
+    }
+    // lastBookId：非空取新
+    {
+        auto it = incoming.find("lastBookId");
+        if (it != incoming.end() && it->second != "null" && it->second != "\"\"") merged["lastBookId"] = it->second;
+    }
+    // 其余标量字段（version / booksMeta / bookSettingsUpdatedAt）取新
+    const char* scalarKeys[] = { "version", "booksMeta", "bookSettingsUpdatedAt" };
+    for (const char* k : scalarKeys) {
+        auto it = incoming.find(k);
+        if (it != incoming.end()) merged[k] = it->second;
+    }
+    std::string out = "{";
+    bool first = true;
+    for (const auto& kv : merged) {
+        if (!first) out += ",";
+        first = false;
+        out += "\"" + JsonEscape(kv.first) + "\":" + kv.second;
+    }
+    out += "}";
+    return out;
 }
 
 std::string SafeId(const std::string& input) {
@@ -604,19 +1016,50 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
         return res;
     }
 
-    if (path == "/api/state" && req.method == "GET") {
+    if (path.rfind("/api/state", 0) == 0 && req.method == "GET") {
         std::vector<unsigned char> data;
         if (!ReadFileBinary(stateFile_, data)) {
             std::string def = "{\"version\":2,\"settings\":{},\"settingsUpdatedAt\":0,\"bookmarks\":{},\"progress\":{},\"deleted\":{},\"readmarks\":{},\"history\":[],\"lastBookId\":null,\"booksMeta\":{}}";
             data.assign(def.begin(), def.end());
         }
-        std::string body = "{\"ok\":true,\"state\":" + std::string(data.begin(), data.end()) + "}";
+        // 分级同步：?light=1 只回传进度/书签/lastBookId 等小字段，
+        // 不带上 734KB 的 readmarks，让高频档真正跑得动 333ms。
+        std::string stateJson(data.begin(), data.end());
+        if (QueryParam(path, "light") == "1") {
+            auto items = JsonObjectItems(stateJson);
+            const char* keep[] = { "version", "progress", "bookmarks", "deleted",
+                                   "history", "bookSettings", "bookSettingsUpdatedAt",
+                                   "settings", "settingsUpdatedAt", "infoBlocks", "lastBookId" };
+            std::string slim = "{";
+            bool first = true;
+            for (const char* k : keep) {
+                auto it = items.find(k);
+                if (it == items.end()) continue;
+                if (!first) slim += ",";
+                first = false;
+                slim += "\"" + std::string(k) + "\":" + it->second;
+            }
+            slim += "}";
+            stateJson = slim;
+        }
+        std::string body = "{\"ok\":true,\"state\":" + stateJson + "}";
         res.body.assign(body.begin(), body.end());
         return res;
     }
 
-    if (path == "/api/state" && req.method == "PUT") {
-        WriteFileBinary(stateFile_, req.body);
+    if (path.rfind("/api/state", 0) == 0 && req.method == "PUT") {
+        // 多台设备各自推整份快照，服务端按字段合并后再落盘：
+        // 进度/书签/已读标记按书取 actAt 新的，历史/屏蔽按 id 去重，互不覆盖。
+        std::vector<unsigned char> existing;
+        std::string merged;
+        if (ReadFileBinary(stateFile_, existing)) {
+            std::string oldJson(existing.begin(), existing.end());
+            merged = MergeStateJson(oldJson, jsonBody);
+        } else {
+            merged = jsonBody;
+        }
+        std::vector<unsigned char> data(merged.begin(), merged.end());
+        WriteFileBinary(stateFile_, data);
         std::string body = "{\"ok\":true}";
         res.body.assign(body.begin(), body.end());
         return res;
@@ -694,11 +1137,20 @@ HttpServer::Response HttpServer::HandleApi(const Request& req) {
         if (!id.empty()) {
             auto meta = LoadMeta();
             BookMeta m;
-            m.id = id;
+            auto existing = meta.find(id);
+            if (existing != meta.end()) {
+                // 改名只改显示名：磁盘文件名和书序必须留在原记录里，
+                // 否则 /api/library 找不到实体文件，另一端会把这本书当成不存在。
+                m = existing->second;
+            } else {
+                m.id = id;
+                m.addedAt = NowMs();
+            }
             m.name = SafeName(JsonGetString(jsonBody, "name"));
-            m.type = JsonGetString(jsonBody, "type");
-            m.size = JsonGetNumber(jsonBody, "size");
-            m.addedAt = NowMs();
+            std::string type = JsonGetString(jsonBody, "type");
+            if (!type.empty()) m.type = type;
+            unsigned long long size = JsonGetNumber(jsonBody, "size");
+            if (size) m.size = size;
             meta[id] = m;
             SaveMeta(meta);
         }

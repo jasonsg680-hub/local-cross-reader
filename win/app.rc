@@ -1,6 +1,6 @@
 #include <windows.h>
 
-// 应用图标（资源 ID 1，Windows 取第一个图标作为 exe 图标）
+// Ӧ��ͼ�꣨��Դ ID 1��Windows ȡ��һ��ͼ����Ϊ exe ͼ�꣩
 1 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
@@ -17,11 +17,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Local\0"
-            VALUE "FileDescription", "本地阅读器\0"
+            VALUE "FileDescription", "�����Ķ���\0"
             VALUE "FileVersion", "1.0.0.0\0"
             VALUE "InternalName", "LocalReader\0"
             VALUE "OriginalFilename", "LocalReader.exe\0"
-            VALUE "ProductName", "本地阅读器\0"
+            VALUE "ProductName", "�����Ķ���\0"
             VALUE "ProductVersion", "1.0.0.0\0"
         END
     END

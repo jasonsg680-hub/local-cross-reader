@@ -6,7 +6,7 @@
     python 模型下载/体检.py
 
 检查项分三组：
-  A. 基础朗读（Kokoro / sherpa-onnx，8766）
+  A. 朗读服务（8766）
   B. GPT 音色底座（整合包 + 底模 + runtime）
   C. 5 个音色资产（参考音频 + 诗歌剧专属权重）
 每项给出 ok / warn / miss 与说明，最后汇总"能不能达到完全一样"。
@@ -19,7 +19,6 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PKG = os.path.join(ROOT, "ai-voice", "GPT-SoVITS-v5", "GPT-SoVITS-v5-20261006")
-KOKORO = os.path.join(ROOT, "tts", "models", "kokoro-multi-lang-v1_0")
 TTS_PY = os.path.join(ROOT, "tts", "tts_server.py")
 MANIFEST = os.path.join(HERE, "音色清单.json")
 
@@ -73,15 +72,12 @@ def load_voices():
 def run():
     groups = []
 
-    # ---- A. 基础朗读 ----
+    # ---- A. 朗读服务 ----
     a = []
     a.append(fitem("朗读服务程序", TTS_PY))
-    a.append(fitem("Kokoro 主模型 model.onnx", os.path.join(KOKORO, "model.onnx"), 300 * 1024 * 1024))
-    a.append(fitem("Kokoro 音色库 voices.bin", os.path.join(KOKORO, "voices.bin")))
-    a.append(fitem("Kokoro 中文词表 lexicon-zh.txt", os.path.join(KOKORO, "lexicon-zh.txt")))
-    a.append({"name": "基础朗读服务 8766", "level": "ok" if port_listening(8766) else "warn",
+    a.append({"name": "朗读服务 8766", "level": "ok" if port_listening(8766) else "warn",
               "detail": "正在运行" if port_listening(8766) else "未运行（双击「启动阅读器.bat」会自动拉起）"})
-    groups.append({"title": "A. 基础朗读（Kokoro，纯 CPU，开箱即用）", "items": a})
+    groups.append({"title": "A. 朗读服务（8766）", "items": a})
 
     # ---- B. GPT 音色底座 ----
     b = []

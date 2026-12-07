@@ -78,13 +78,6 @@ class MainActivity : Activity() {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioFocusHeld = false
 
-    companion object {
-        private const val MEDIA_CHANNEL = "reader_playback"
-        private const val MEDIA_NOTIFICATION_ID = 2026
-        private const val MEDIA_TOGGLE_ACTION = "com.example.localreader.TOGGLE_TTS"
-        private const val REQ_POST_NOTIFICATIONS = 2002
-    }
-
     private fun defaultStatusBarHeight(): Int {
         val id = resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (id > 0) resources.getDimensionPixelSize(id) else 0
@@ -190,9 +183,13 @@ class MainActivity : Activity() {
                 override fun onPlay() { toggleTtsFromMedia() }
                 override fun onPause() { toggleTtsFromMedia() }
                 override fun onStop() { toggleTtsFromMedia() }
+                // 耳机/车机的「下一首/上一首」当作倍速 +0.1x / -0.1x
+                override fun onSkipToNext() { adjustRateFromMedia(10) }
+                override fun onSkipToPrevious() { adjustRateFromMedia(-10) }
             })
             setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
         }
+        playbackToken = mediaSession?.sessionToken
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
@@ -210,6 +207,8 @@ class MainActivity : Activity() {
                             when (key.keyCode) {
                                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK,
                                 KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> toggleTtsFromMedia()
+                                KeyEvent.KEYCODE_MEDIA_NEXT -> adjustRateFromMedia(10)
+                                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> adjustRateFromMedia(-10)
                             }
                         }
                     }
@@ -245,6 +244,16 @@ class MainActivity : Activity() {
         if (now - lastMediaToggleAt < 300) return
         lastMediaToggleAt = now
         notifyJs("window.readerToggleTtsPlayPause && window.readerToggleTtsPlayPause()")
+    }
+
+    private var lastMediaRateAt = 0L
+    private fun adjustRateFromMedia(delta: Int) {
+        // 与播放/暂停同样去重：同一次「下一首」可能既走回调又走广播，
+        // 不去重会一次跳两格（+0.2x）。300ms 内只放行一次。
+        val now = System.currentTimeMillis()
+        if (now - lastMediaRateAt < 300) return
+        lastMediaRateAt = now
+        notifyJs("window.readerAdjustRateFromMedia && window.readerAdjustRateFromMedia($delta)")
     }
 
     // 朗读时持有「长期媒体焦点」：车机/蓝牙耳机（如九号电动车仪表）检测「正在播放的内容」
@@ -294,7 +303,8 @@ class MainActivity : Activity() {
         val state = PlaybackState.Builder()
             .setActions(
                 PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
+                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or
+                    PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
             )
             .setState(
                 if (mediaPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
@@ -313,48 +323,80 @@ class MainActivity : Activity() {
         if (mediaPlaying) requestAudioFocus() else abandonAudioFocus()
     }
 
+    // 朗读期间把媒体通知提升为前台服务：进程保持前台优先级，WebView 的 JS 不被系统冻结，
+    // 「读完一句→现取下一句」的链路在后台也能继续，不必靠大批量预取硬撑。
+    // Service 和 Activity 同一个进程，不额外开进程、不额外吃内存，只有这一条常驻通知。
     private fun postMediaNotification() {
-        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        } else PendingIntent.FLAG_UPDATE_CURRENT
-        val togglePi = PendingIntent.getBroadcast(
-            this, 0, Intent(MEDIA_TOGGLE_ACTION).setPackage(packageName), piFlags
-        )
-        val openPi = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).apply {
-                setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }, piFlags
-        )
-        val action = if (mediaPlaying) {
-            Notification.Action(R.drawable.ic_media_pause, "暂停", togglePi)
-        } else {
-            Notification.Action(R.drawable.ic_media_play, "播放", togglePi)
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, MEDIA_CHANNEL)
-        } else {
-            @Suppress("DEPRECATION") Notification.Builder(this)
-        }
-        builder.setSmallIcon(R.drawable.ic_media_note)
-            .setContentTitle(mediaTitle)
-            .setContentText(if (mediaPlaying) "正在朗读" else "已暂停")
-            .setContentIntent(openPi)
-            .setOngoing(mediaPlaying)
-            .setOnlyAlertOnce(true)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(action)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            builder.setStyle(
-                Notification.MediaStyle()
-                    .setMediaSession(mediaSession?.sessionToken)
-                    .setShowActionsInCompactView(0)
-            )
-        }
+        playbackTitle = mediaTitle
+        playbackPlaying = mediaPlaying
         try {
-            NotificationManagerCompat.from(this).notify(MEDIA_NOTIFICATION_ID, builder.build())
-        } catch (e: SecurityException) {
-            // 通知权限未授予时媒体键仍然可用（MediaSession 独立于通知）
+            val intent = Intent(this, PlaybackForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+            else startService(intent)
+        } catch (e: Exception) {
+            // 个别机型拒绝提升前台服务时退回普通通知，媒体键（MediaSession）照常可用
+            postMediaNotificationFallback()
+        }
+    }
+
+    private fun postMediaNotificationFallback() {
+        try {
+            NotificationManagerCompat.from(this).notify(MEDIA_NOTIFICATION_ID, buildMediaNotification(this))
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    companion object {
+        const val MEDIA_CHANNEL = "reader_playback"
+        const val MEDIA_NOTIFICATION_ID = 2026
+        const val MEDIA_TOGGLE_ACTION = "com.example.localreader.TOGGLE_TTS"
+        const val REQ_POST_NOTIFICATIONS = 2002
+        // 同进程静态引用：Service 构建通知时读当前媒体态和 MediaSession token
+        @JvmStatic var playbackTitle: String = "本地阅读器"
+        @JvmStatic var playbackPlaying: Boolean = false
+        @JvmStatic var playbackToken: MediaSession.Token? = null
+
+        // 媒体通知构建（Activity 回退路径和前台服务共用同一份）
+        @JvmStatic
+        fun buildMediaNotification(context: Context): Notification {
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else PendingIntent.FLAG_UPDATE_CURRENT
+            val togglePi = PendingIntent.getBroadcast(
+                context, 0, Intent(MEDIA_TOGGLE_ACTION).setPackage(context.packageName), piFlags
+            )
+            val openPi = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java).apply {
+                    setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }, piFlags
+            )
+            val playing = playbackPlaying
+            val action = if (playing) {
+                Notification.Action(R.drawable.ic_media_pause, "暂停", togglePi)
+            } else {
+                Notification.Action(R.drawable.ic_media_play, "播放", togglePi)
+            }
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, MEDIA_CHANNEL)
+            } else {
+                @Suppress("DEPRECATION") Notification.Builder(context)
+            }
+            builder.setSmallIcon(R.drawable.ic_media_note)
+                .setContentTitle(playbackTitle)
+                .setContentText(if (playing) "正在朗读" else "已暂停")
+                .setContentIntent(openPi)
+                .setOngoing(playing)
+                .setOnlyAlertOnce(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .addAction(action)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && playbackToken != null) {
+                builder.setStyle(
+                    Notification.MediaStyle()
+                        .setMediaSession(playbackToken)
+                        .setShowActionsInCompactView(0)
+                )
+            }
+            return builder.build()
         }
     }
 
@@ -365,9 +407,17 @@ class MainActivity : Activity() {
                 val stopped = mode == "stop"
                 mediaPlaying = mode == "play"
                 mediaTitle = if (title.isBlank()) "本地阅读器" else title
+                // 锁屏续读覆盖所有朗读方式：预合成音频走 WebView 的 <audio>，不经过系统 TTS，
+                // 所以唤醒锁挂在页面共用的媒体状态上——开始/继续朗读时拿锁，暂停/停止时释放。
+                if (mediaPlaying) acquireTtsWakeLock() else releaseTtsWakeLock()
                 if (stopped) {
                     mediaSession?.isActive = false
                     abandonAudioFocus()
+                    playbackPlaying = false
+                    // 停掉前台服务（否则进程会一直被当成前台，白白占优先级）
+                    try {
+                        stopService(Intent(this@MainActivity, PlaybackForegroundService::class.java))
+                    } catch (e: Exception) { /* ignore */ }
                     try {
                         NotificationManagerCompat.from(this@MainActivity).cancel(MEDIA_NOTIFICATION_ID)
                     } catch (e: Exception) { /* ignore */ }
@@ -484,6 +534,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         releaseTtsWakeLock()
         abandonAudioFocus()
+        try { stopService(Intent(this, PlaybackForegroundService::class.java)) } catch (e: Exception) { /* ignore */ }
         if (::tts.isInitialized) {
             tts.stop()
             tts.shutdown()
@@ -527,10 +578,12 @@ class MainActivity : Activity() {
             if (ttsWakeLock == null) {
                 val pm = getSystemService(POWER_SERVICE) as PowerManager
                 ttsWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localreader:tts")
+                // 非引用计数：重复 acquire 只刷新超时，长篇朗读可持续续锁，一次 release 即完全释放。
+                ttsWakeLock?.setReferenceCounted(false)
             }
             val lock = ttsWakeLock ?: return
-            // 带超时兜底：朗读自然结束后即使没走到 release 也会自动释放。
-            if (!lock.isHeld) lock.acquire(10 * 60 * 1000L)
+            // 12 小时兜底：即使 JS 没走到 stop 也不会永久持有；继续朗读时会重新 acquire 刷新。
+            lock.acquire(12 * 60 * 60 * 1000L)
         } catch (e: Exception) { /* 拿不到唤醒锁不影响正常朗读 */ }
     }
 
@@ -699,6 +752,24 @@ class MainActivity : Activity() {
     }
 
     inner class TtsBridge {
+
+        // 通用设置的「重启应用」：定时拉起自己再结束当前进程，书架/进度/设置都在本地 storage，不会丢。
+        @JavascriptInterface
+        fun restartApp() {
+            runOnUiThread {
+                val launch = this@MainActivity.packageManager
+                    .getLaunchIntentForPackage(this@MainActivity.packageName) ?: return@runOnUiThread
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                val pi = PendingIntent.getActivity(
+                    this@MainActivity, 0x5A17, launch,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val am = this@MainActivity.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+                am.setExact(android.app.AlarmManager.RTC, System.currentTimeMillis() + 400, pi)
+                this@MainActivity.finish()
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        }
 
         // 供页面判断系统语音是否真的可用；不可用时给出可操作的提示，而不是点了没反应。
         @JavascriptInterface

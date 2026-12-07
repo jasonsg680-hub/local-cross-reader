@@ -36,11 +36,11 @@
     <div class="toolbar-spacer"></div>
     <button class="tool-btn" id="btn-search" title="搜索书中文字"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg></span><span class="tool-label">搜索</span></button>
     <button class="tool-btn" id="btn-info" title="消息记录"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg></span><span class="tool-label">消息</span><span class="info-dot" hidden></span></button>
-    <button class="tool-btn" id="btn-copy" title="复制正文（本屏 / 本章）" aria-pressed="false"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="tool-label">复制</span></button>
+    <button class="tool-btn" id="btn-copy" title="左键复制本章，右键选择本屏 / 本章" aria-pressed="false"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg></span><span class="tool-label">复制</span></button>
     <button class="tool-btn" id="btn-look" title="文字排版（字号 / 行距 / 主题），边调边看效果" aria-pressed="false"><span class="tool-ico">Aa</span><span class="tool-label">文本</span></button>
     <button class="tool-btn mobile-only" id="btn-mobile-play" title="播放/暂停朗读"><span class="tool-ico"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg></span></button>
     <button class="tool-btn mobile-speed-btn" id="btn-speed" title="播放倍速（只改播放速度，不重合成）"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fast"/></svg></span><span class="tool-label">倍速</span></button>
-    <button class="tool-btn win-only" id="btn-fit-window" title="窗口贴合：上方贴紧屏幕、下方贴任务栏、宽度占屏 66%"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fit"/></svg></span><span class="tool-label">贴合窗口</span></button>
+    <button class="tool-btn win-only" id="btn-fit-window" title="窗口贴合：上方贴紧屏幕、下方贴任务栏、宽度占屏 45%"><span class="tool-ico"><svg class="ico" aria-hidden="true"><use href="#i-fit"/></svg></span><span class="tool-label">贴合窗口</span></button>
     <input type="file" id="file-input" accept=".txt,.epub,.pdf,.mobi,.azw3,text/plain,application/epub+zip,application/pdf" multiple hidden>
   </header>
 
@@ -112,7 +112,6 @@
 
       <section class="panel" data-panel="ai">
         <div class="ai-sticky-top">
-        <div class="panel-head"><span>AI 朗读</span><span id="tts-status" class="badge">就绪</span></div>
         <!-- 当前活动提示条：常驻，收起控制区也能看到「现在在干什么」。
              预合成显示 N/M 句，实时朗读显示加载引擎 / 正在读哪一句。 -->
         <div id="ai-activity-bar" class="ai-activity-bar" title="点开查看当前句全文">
@@ -136,18 +135,20 @@
             <button class="ctrl-btn" id="tts-prev" title="跳到上一句并朗读">⏮ 上一句</button>
             <button class="ctrl-btn" id="tts-next" title="跳到下一句并朗读">下一句 ⏭</button>
           </div>
-          <label class="check auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本章</span></label>
+          <label class="check auto-sync-toggle tts-scope-toggle" for="set-only-chapter"><input type="checkbox" id="set-only-chapter"><span>仅朗读本页</span></label>
           <div class="speed-control desktop-speed-row" title="只改变播放速度，不重合成、不改音色">
             <div class="speed-control-head"><span>播放加速</span><span id="playback-rate-val" class="val">1.0x</span></div>
-            <input type="range" id="playback-rate" min="50" max="300" step="5">
+            <span class="rate-slider"><input type="range" id="playback-rate" min="0" max="100" step="1" title="中间 1x，左 0.5x、右 3x，对数刻度；右键回到 1x"></span>
           </div>
           <div class="speed-control mobile-speed-row mobile-only" title="只改变播放速度，不重合成、不改音色">
             <div class="speed-control-head"><span>播放加速（倍速）</span><span id="mobile-playback-rate-val" class="val">1.0x</span></div>
-            <input type="range" id="mobile-playback-rate" min="50" max="300" step="5">
+            <span class="rate-slider"><input type="range" id="mobile-playback-rate" min="0" max="100" step="1" title="中间 1x，左 0.5x、右 3x，对数刻度；双击回到 1x"></span>
           </div>
           </div>
         </details>
         </div>
+        <!-- 下半部分独立滚动：预合成/朗读设置只在这一块里滚，内容永不钻到上方朗读控制按钮底下 -->
+        <div class="ai-scroll-body">
         <!-- 朗读进度条已移除（用户不需要）：JS 里对 #tts-progress-bar 的写入均做了空值保护 -->
         <details class="prebuilt-block" id="prebuilt-details">
           <summary class="fold-summary"><span class="desktop-label">预合成</span><span class="mobile-label">预合成</span><span id="prebuilt-mini-status" class="badge" title="预合成状态：已完成表示本书音频已全部生成，手机端可直接下载播放"></span></summary>
@@ -165,7 +166,7 @@
           </div>
           <div class="prebuilt-params mobile-only">
             <label class="stack">音色 / 模型（手机远程控制电脑时选；电脑本机自动跟随朗读音色）
-              <select id="prebuilt-voice"><option value="">正在读取电脑音色…</option></select>
+              <select id="prebuilt-voice" class="voice-select"><option value="">正在读取电脑音色…</option></select>
             </label>
             <label class="stack">合成语速（写进音频；改语速会重做这本书已合成的音频）
               <select id="prebuilt-rate">
@@ -228,22 +229,30 @@
             </label>
             <div class="mobile-only" id="android-tts-hint">手机上统一使用「系统语音」（安卓自带的文字转语音，可离线）；浏览器语音、Windows 语音和 AI 语音只在电脑端有效。没声音时先点下面的测试按钮检查中文语音包。</div>
             <button class="mini-btn mobile-only" id="btn-test-android-tts">测试系统语音</button>
-            <label>音色 <select id="set-tts-voice"></select></label>
+            <label>音色 <select id="set-tts-voice" class="voice-select"></select></label>
             <label class="check auto-sync-toggle" for="set-force-fresh-voice"><input type="checkbox" id="set-force-fresh-voice"><span>已有预合成也用当前新音色朗读（勾选后忽略预合成，改用实时合成）</span></label>
             <label id="row-set-rate">语速 <span id="set-rate-val" class="val"></span><input type="range" id="set-rate" min="50" max="200" step="5"><span id="set-rate-cap" class="cap-hint"></span></label>
             <label id="row-set-pitch">音调 <span id="set-pitch-val" class="val"></span><input type="range" id="set-pitch" min="50" max="150" step="5"><span id="set-pitch-cap" class="cap-hint"></span></label>
-            <label class="stack server-only">本地 AI 语音服务地址（桌面端默认 localhost）
+            <div class="unread-after-row">
+              <button class="mini-btn" id="btn-unread-after" title="以鼠标框选的句子为界（没框选才用当前朗读句），把它之后的所有句子清成未读；两部设备一起生效">选中句之后设为未读</button>
+              <span class="hint">从当前朗读句之后重新开始听：后面的句子不再显示已读黄标，重新读过的句子会再标上。</span>
+            </div>
+            <label class="stack server-only">
               <input type="text" id="set-local-ai-url" placeholder="http://127.0.0.1:8766">
+              <span class="hint">本地 AI 语音服务地址（桌面端默认 localhost）</span>
             </label>
-            <label class="stack server-only">自定义 AI 接口地址（POST JSON: {text,voice,rate,pitch} → {audioUrl} 或 {audio:base64}）
+            <label class="stack server-only">
               <input type="text" id="set-ai-url" placeholder="http://192.168.1.10:9000/tts">
+              <span class="hint">自定义 AI 接口地址（POST JSON: {text,voice,rate,pitch} → {audioUrl} 或 {audio:base64}）</span>
             </label>
-            <label class="stack server-only">API Key（可选）
+            <label class="stack server-only">
               <input type="text" id="set-ai-key" placeholder="可留空">
+              <span class="hint">API Key（可选）</span>
             </label>
           </div>
           </div>
         </details>
+        </div>
       </section>
 
       <section class="panel" data-panel="sync">
@@ -279,10 +288,16 @@
 
       <section class="panel" data-panel="general">
         <div class="panel-head"><span>通用设置</span></div>
-        <div class="settings-group">
+        <div class="settings-group vram-group">
           <label class="check auto-sync-toggle win-only"><input type="checkbox" id="set-auto-release-vram" checked><span>空闲时自动释放显存</span></label>
           <div class="hint win-only">GPT 音色空闲 10 分钟自动退出、回收显存；下次朗读会自动重新加载。取消勾选后会一直留着，随时能接着合成。</div>
         </div>
+        <!-- 版本号固定放最后：以后加新设置插在它上面，保持它始终是最后一项。 -->
+        <div class="settings-group restart-group">
+          <button class="mini-btn" id="btn-restart-app" title="关闭并重新打开阅读器">重启应用</button>
+          <div class="hint">书架、进度和设置都会保留。</div>
+        </div>
+        <div class="settings-group version-group"><div class="hint" id="app-version-line"></div></div>
       </section>
     </aside>
 
@@ -313,7 +328,7 @@
   <div id="speed-float" class="speed-float hidden" aria-label="音频播放加速">
     <div class="speed-float-head"><button id="speed-float-play" title="播放 / 暂停"><svg class="ico js-playico" aria-hidden="true"><use href="#i-play"/></svg></button><span class="speed-float-grip" title="按住拖动可移动控制台">⠿ 播放加速</span><button id="speed-float-close" title="收起调速窗">×</button></div>
     <div class="speed-float-row">
-      <input type="range" id="float-playback-rate" min="50" max="300" step="5">
+      <span class="rate-slider"><input type="range" id="float-playback-rate" min="0" max="100" step="1" title="中间 1x，左 0.5x、右 3x，对数刻度；框内右键或双击回到 1x"></span>
       <span id="float-playback-rate-val" class="val">1.0x</span>
     </div>
   </div>
@@ -454,6 +469,7 @@
 <script src="js/prebuilt.js"></script>
 <script src="js/tts.js"></script>
 <script src="js/adapters.js"></script>
+<script src="js/booktitle.js"></script>
 <script src="js/sync.js"></script>
 <script src="js/app.js"></script>
 </body>

@@ -22,7 +22,7 @@
 - 定位：完全本地、离线优先，Windows + Android 共用 `reader/` Web 核心。
 - 格式：TXT / EPUB / PDF / MOBI / AZW3。
 - 朗读：句子级 AI 语音、预合成、多音色、双端同步。
-- 部署：仓库不含模型，双击 `部署模型.bat` 一键下载 Kokoro；GPT-SoVITS 可选部署见 `DEPLOY.md`。
+- 部署：仓库不含模型，AI 朗读用 GPT-SoVITS 角色音色，整合包与音色资产按 `DEPLOY.md` 用网盘直链下载；无 GPU 可用系统自带语音。
 - 构建：Windows 双击启动脚本；Android 用 Gradle 打包，详见 `DEPLOY.md`。
 
 ## 发布边界（已经按你的要求处理）

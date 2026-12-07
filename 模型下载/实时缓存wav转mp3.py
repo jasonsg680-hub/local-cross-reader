@@ -50,7 +50,7 @@ def is_realtime_cache(name):
     stem = low[:-4]
     if stem.startswith("gpt_"):
         return True
-    # kokoro 散装：<32位hash>.wav 或 manbo_<32位hash>.wav
+    # 旧版散装缓存：<32位hash>.wav 或 manbo_<32位hash>.wav（历史文件仍要能转换）
     core = stem[6:] if stem.startswith("manbo_") else stem
     return len(core) == 32 and all(c in "0123456789abcdef" for c in core)
 
