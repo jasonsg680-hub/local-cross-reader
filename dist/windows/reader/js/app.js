@@ -4,7 +4,7 @@
   // 窗口外一律按「最后真实操作时间」判断谁赢，不再额外偏袒本机。
   const appBootAt = Date.now();
   // 版本号与 android/app/build.gradle 保持一致，通用设置末尾直接显示。
-  const APP_VERSION = { code: 265, name: '3.157' };
+  const APP_VERSION = { code: 266, name: '3.158' };
   const $ = selector => document.querySelector(selector);
   const $$ = selector => Array.from(document.querySelectorAll(selector));
 
