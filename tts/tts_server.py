@@ -841,6 +841,13 @@ class PrebuiltManager:
         # 签名命中复用，预合成写入或删书时签名变化自动失效，另有 2 秒 TTL 兜底。
         self._list_cache = None
         self._list_cache_lock = threading.Lock()
+        # 状态栏专用的轻量清单：只数"磁盘上确实存在的音频条数/音色/字节"，
+        # 不逐句 sniff_format（完整 list 扫 3.9 万文件要 7 秒，手机 1.5 秒必超时）。
+        self._summary_cache = None
+        self._summary_cache_lock = threading.Lock()
+        # 覆盖重做时多个 worker 会并发清理同一批「其它音色」清单，
+        # 读-改-写必须串行，否则后落盘的会覆盖掉前面已删的条目。
+        self._other_clean_lock = threading.Lock()
         # GPT-SoVITS 推理吃显存，但 3090(24G) 单路仅占约 7G。
         # 默认 4 路并行把 GPU 吃满（实测 2 路时利用率仅 ~28%、风扇不转），
         # 最多 6 路，前端仍可手动下调；小显存卡选 1~2 路即可。
@@ -1155,6 +1162,67 @@ class PrebuiltManager:
             pass
         return out
 
+    def remove_other_voice_copies(self, book_id, voice, hashes, keep_voice=None):
+        """覆盖合成专用：删掉同一本书在「其它音色」目录下这些句子的音频。
+
+        覆盖的语义是「一句只留当前音色一份」：当前音色已落地的句子，若在
+        别的音色目录里还有副本，要把那些副本连同清单条目一起删掉。
+        只动传入的 hash（调用方传 text_hashes 双口径），只动同一本书，
+        且永不删 keep_voice（当前音色）目录——正常朗读/补做路径不调本方法，
+        所以「先预合成、再实时读各存一条」的多音色并存不受影响。
+
+        返回 (删掉的音频数, 清掉条目的音色数)。
+        """
+        hashes = set(h for h in (hashes or []) if h)
+        if not hashes:
+            return 0, 0
+        book_id = str(book_id or "")
+        keep_voice = str(keep_voice if keep_voice is not None else voice or "")
+        root_abs = os.path.abspath(self.root)
+        deleted = 0
+        voices_touched = 0
+        for folder, _dirs, files in os.walk(root_abs):
+            if "manifest.json" not in files:
+                continue
+            mf = os.path.join(folder, "manifest.json")
+            try:
+                with open(mf, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(m, dict) or str(m.get("bookId") or "") != book_id:
+                continue
+            # 当前音色目录一个字节都不动，只清别的音色
+            mv = str(m.get("voice") or "")
+            if mv == keep_voice:
+                continue
+            entries = m.get("entries") or {}
+            changed = False
+            for h in list(entries.keys()):
+                if h not in hashes:
+                    continue
+                fp = self._entry_file_path(folder, entries[h] or {}, h)
+                if fp:
+                    try:
+                        os.remove(fp)
+                        deleted += 1
+                    except OSError:
+                        pass
+                del entries[h]
+                changed = True
+            if changed:
+                m["entries"] = entries
+                m["total"] = len(entries)
+                m["done"] = len(entries)
+                self._save_manifest(mf, m)
+                voices_touched += 1
+        if voices_touched:
+            # 取音索引和列表缓存都指向刚删的文件，必须失效重建
+            with self.lock:
+                self._book_hash_index = None
+                self._list_cache = None
+        return deleted, voices_touched
+
     def _list_signature(self):
         """list_books 缓存签名：manifest 文件 + 音频目录的结构指纹。
 
@@ -1238,6 +1306,63 @@ class PrebuiltManager:
         with self._list_cache_lock:
             self._list_cache = (sig, now, result)
         return result
+
+    def summary_books(self, book_id=""):
+        """轻量状态清单：只给状态栏用，字段与 list_books 中状态相关的保持一致。
+
+        与 list_books 的区别：不逐文件 sniff_format 魔数（3.9 万次 open+read16
+        实测要 7 秒），也不返回 hashes/chapters/formats 这些下载才需要的大数组。
+        格式直接沿用清单里记录的 format（缺省按扩展名推断），音频是否真实存在
+        仍用 getsize 校验，残留条目不计数。实测 0.8 秒、响应几 KB，手机 1.5 秒
+        超时内稳稳拿到。签名变化（预合成写入/删书）自动失效，另有 10 秒 TTL。
+        """
+        want = str(book_id or "")
+        sig = self._list_signature()
+        now = time.time()
+        with self._summary_cache_lock:
+            cached = self._summary_cache
+            if cached and cached[0] == sig and now - cached[1] < 10.0:
+                books = cached[2]
+                return [b for b in books if not want or str(b.get("bookId") or "") == want] if want else books
+        # 缓存里必须始终放「全部书」： bookId 过滤只在返回时做。
+        # 若把过滤后的结果直接缓存，下一本书记就会命中上一本的残缺缓存而查不到。
+        result = []
+        try:
+            for folder, _dirs, files in os.walk(self.root):
+                if "manifest.json" not in files:
+                    continue
+                path = os.path.join(folder, "manifest.json")
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        m = json.load(f)
+                except Exception:
+                    continue
+                entries = m.get("entries", {}) or {}
+                done, total_bytes = 0, 0
+                for h, e in entries.items():
+                    fp = self._entry_file_path(folder, e, h)
+                    if not fp:
+                        continue
+                    try:
+                        size = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    if size > 100:
+                        done += 1
+                        total_bytes += size
+                result.append({
+                    "bookId": m.get("bookId"), "bookName": m.get("bookName"),
+                    "voice": m.get("voice"), "total": m.get("total", 0),
+                    "done": done, "createdAt": m.get("createdAt", 0),
+                    "updatedAt": m.get("updatedAt", 0) or m.get("createdAt", 0),
+                    "bytes": total_bytes, "entryCount": len(entries),
+                    "missing": max(0, len(entries) - done),
+                })
+        except Exception:
+            pass
+        with self._summary_cache_lock:
+            self._summary_cache = (sig, now, list(result))
+        return [b for b in result if not want or str(b.get("bookId") or "") == want]
 
     def delete_book(self, book_id, voice=""):
         """删除某本书在电脑上的全部预合成目录、清单和索引。
@@ -1701,6 +1826,94 @@ class PrebuiltManager:
         update(done_delta=(len(texts) - len(todo)))
         log("预合成开始 %s/%s 共 %d 句（复用已有 %d，待合成 %d，%d 路并行）" %
             (book_name, voice, len(texts), len(texts) - len(todo), len(todo), workers), "INFO")
+
+        # 覆盖重做：旧音色副本不再等全本跑完才删，改成「边合成边清」。
+        # 统计写进 job["otherCleaned"]，前端轮询能立刻看到「已清理 N 句旧音色」。
+        # 只清「当前音色确实已有真实音频」的句子：复用句现在就清，新句合成落地后清。
+        # 永不删当前音色目录（keep_voice=voice），失败/取消的句子没有新音频兜底就不清。
+        # 其它音色目录只在开始时扫一次并缓存，每句清理只改这几个小清单，不做全盘 walk。
+        other_cleaned = [0]
+        other_dirs = []
+        def scan_other_dirs():
+            found = []
+            for folder, _dirs, files in os.walk(os.path.abspath(self.root)):
+                if "manifest.json" not in files:
+                    continue
+                mf = os.path.join(folder, "manifest.json")
+                try:
+                    with open(mf, "r", encoding="utf-8") as f:
+                        m = json.load(f)
+                except Exception:
+                    continue
+                if not isinstance(m, dict) or str(m.get("bookId") or "") != str(book_id):
+                    continue
+                if str(m.get("voice") or "") == str(voice):
+                    continue
+                found.append((folder, mf))
+            return found
+
+        def clean_other_for(text, landed_hashes=None):
+            if not force:
+                return
+            hs = set(h for h in self.text_hashes(text) if h)
+            if not hs:
+                return
+            if landed_hashes is not None:
+                # 新句刚落盘、清单还没 save 到磁盘：调用方明确知道它已落地，
+                # 直接用传入的 hash，不再读盘确认（读盘会漏判、拖到末尾才清）。
+                safe = hs & set(landed_hashes)
+            else:
+                safe = hs & self.own_audio_hashes(book_id, voice, book_name)
+            if not safe:
+                return
+            nfile = 0
+            with self._other_clean_lock:
+                for folder, mf in other_dirs:
+                    try:
+                        with open(mf, "r", encoding="utf-8") as f:
+                            m = json.load(f)
+                    except Exception:
+                        continue
+                    entries = m.get("entries") or {}
+                    changed = False
+                    for h in list(entries.keys()):
+                        if h not in safe:
+                            continue
+                        fp = self._entry_file_path(folder, entries[h] or {}, h)
+                        if fp:
+                            try:
+                                os.remove(fp)
+                                nfile += 1
+                            except OSError:
+                                pass
+                        del entries[h]
+                        changed = True
+                    if changed:
+                        m["entries"] = entries
+                        m["total"] = len(entries)
+                        m["done"] = len(entries)
+                        self._save_manifest(mf, m)
+            if nfile:
+                other_cleaned[0] += nfile
+                with self.lock:
+                    job = self.jobs.get(key)
+                    if job:
+                        job["otherCleaned"] = other_cleaned[0]
+                    self._book_hash_index = None
+                    self._list_cache = None
+                    self._summary_cache = None
+
+        if force:
+            with self.lock:
+                job = self.jobs.get(key)
+                if job:
+                    job["otherCleaned"] = 0
+            other_dirs = scan_other_dirs()
+            # 复用句（当前音色已落地、不会重新合成）立刻清旧副本
+            for i, text in enumerate(texts):
+                hit = audio_exists_for(self.text_hashes(text))
+                if hit:
+                    clean_other_for(text)
         # 页面关闭/取消后必须停下：前端每 3 秒轮询一次并刷新 lastSeen，
         # 若长时间没有任何页面在查询（关了浏览器/切走），看门狗自动取消。
         # 手机远程下达的任务带 persist，不受看门狗约束，只在显式取消时停。
@@ -1763,7 +1976,10 @@ class PrebuiltManager:
                 entry = {
                     "duration": duration, "size": os.path.getsize(mp3),
                     "file": os.path.relpath(mp3, d).replace("\\", "/"),
-                    "format": fmt, "order": idx + 1, "text": text, "rate": rate
+                    "format": fmt, "order": idx + 1, "text": text, "rate": rate,
+                    # 音频真正落盘的时间：手机下载时按它判断"电脑上最后出现的那条"，
+                    # 也是本机缓存判断"和电脑那条不一样、需要替换"的版本号。
+                    "at": time.time()
                 }
                 if ch is not None:
                     entry["chapter"] = ch
@@ -1774,6 +1990,10 @@ class PrebuiltManager:
                 if self._book_hash_index is not None and book_id in self._book_hash_index:
                     for hh in self.text_hashes(text):
                         self._book_hash_index[book_id].setdefault(hh, mp3)
+            # 新句已落盘：立刻清掉它在其它音色的旧副本（覆盖重做边合成边清）。
+            # 必须在 self.lock 外调用（内部还会拿锁），避免重入死锁。
+            # text_hash 是刚写进 entries 的 key，用它当落地凭据，不等 save_manifest。
+            clean_other_for(text, landed_hashes=[h])
             return True, ""
 
         # 有限并行的滑动窗口：始终保持最多 workers 句在合成，
@@ -1885,6 +2105,29 @@ class PrebuiltManager:
         manifest["finishedAt"] = time.time()
         # save_manifest 内部会把 job.extraChapters 合并进章节汇总（按 index 取 max，重复提交不叠加）。
         save_manifest()
+        if force:
+            # 覆盖 = 一句只留当前音色一份：本次提交且当前音色已真实落地的句子，
+            # 把它在其它音色目录里的副本删掉。以「当前音色实际上已有音频」为准，
+            # 失败/取消没落地的句子不动，避免删了旧的却没新的可播。
+            try:
+                own_now = self.own_audio_hashes(book_id, voice, book_name)
+                clean = set()
+                for t in texts:
+                    for hh in self.text_hashes(t):
+                        if hh in own_now:
+                            clean.add(hh)
+                for hh in (all_hashes or []):
+                    if hh in own_now:
+                        clean.add(hh)
+                if clean:
+                    with self._other_clean_lock:
+                        nfile, nvoice = self.remove_other_voice_copies(book_id, voice, clean)
+                    with self.lock:
+                        self._summary_cache = None
+                    log("覆盖清理：%d 句删掉其它音色副本（%d 文件/%d 音色）" %
+                        (len(clean), nfile, nvoice), "INFO")
+            except Exception:
+                log("覆盖清理其它音色副本失败: " + traceback.format_exc(), "WARN")
         with self.lock:
             job = self.jobs.get(key)
             if job:
@@ -2000,7 +2243,7 @@ class PrebuiltManager:
                 f.write(data)
             entries[h] = {"duration": duration, "size": len(data), "file": rel,
                           "format": ext, "text": text, "rate": 100,
-                          "voice": voice, "voices": [voice]}
+                          "voice": voice, "voices": [voice], "at": time.time()}
             manifest["total"] = len(entries)
             self._save_manifest(mpath, manifest)
             if self._book_hash_index is not None and book_id in self._book_hash_index:
@@ -2025,12 +2268,58 @@ class PrebuiltManager:
         fmt = self.sniff_format(path)
         return path, self.mime_for_format(fmt), fmt
 
-    def merged_manifest(self, book_id, preferred_voice=""):
+    def backfill_audio_times(self, book_id):
+        """把老音频清单里缺 at 的条目按文件创建时间补上并写回，一次性固化。
+
+        不删任何文件、不改音频和清单其它字段；只给缺 at 的 entry 加一个 at。
+        由 /prebuilt/manifest-all 在返回前调用，不能放进 merged_manifest——
+        后者会在 start() 持有 self.lock 时被调用，内部再拿锁会死锁。
+        """
+        changed_any = False
+        for folder, _dirs, files in os.walk(self.root):
+            if "manifest.json" not in files:
+                continue
+            mpath = os.path.join(folder, "manifest.json")
+            try:
+                with open(mpath, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(m, dict) or str(m.get("bookId") or "") != str(book_id or ""):
+                continue
+            changed = False
+            for h, e in ((m.get("entries") or {}).items()):
+                if not isinstance(e, dict) or float(e.get("at") or 0) > 0:
+                    continue
+                path = self._entry_file_path(folder, e, h)
+                if not path:
+                    continue
+                try:
+                    at = os.path.getctime(path) or os.path.getmtime(path)
+                except OSError:
+                    try:
+                        at = os.path.getmtime(path)
+                    except OSError:
+                        continue
+                if at > 0:
+                    e["at"] = at
+                    changed = True
+            if changed:
+                with self.lock:
+                    self._save_manifest(mpath, m)
+                changed_any = True
+        return changed_any
+
+    def merged_manifest(self, book_id, preferred_voice="", latest_first=False):
         """把同一本书所有音色的清单合成一份（只收磁盘上真实存在的音频）。
 
         桌面端统计和朗读都用它：换音色后不该显示「没有预合成」，只要任意
         一种音色做过这本书，就能在章节/正文里看到并直接播放。取音频仍走
         /prebuilt/audio，服务端会按 hash 全局兜底，不受 voice key 影响。
+
+        latest_first=True（手机下载用）：同一句有多个音色时，以音频写入时间
+        最晚的那条为代表，voices 也按时间从新到旧排；老数据没有 at 字段时
+        回退用磁盘文件 mtime。桌面端默认 False，保持"当前音色优先"不变。
         """
         merged = {"bookId": str(book_id or ""), "bookName": "", "voice": "*",
                   "entries": {}, "chapters": [], "total": 0}
@@ -2070,6 +2359,25 @@ class PrebuiltManager:
                         continue
                 except OSError:
                     continue
+                item = dict(e or {})
+                # 写入时间优先取清单里的 at；老数据没有时用文件 mtime 回退，
+                # 保证手机端也能比出"电脑上最新那条"和本机缓存的版本差异。
+                at = 0.0
+                try:
+                    at = float(item.get("at") or 0)
+                except (TypeError, ValueError):
+                    at = 0.0
+                if at <= 0:
+                    # 老音频没时间戳：按文件创建时间（Windows 取 ctime，回退 mtime）
+                    # 回退一个，不删任何老文件；清单的持久化由 backfill_audio_times 做。
+                    try:
+                        at = os.path.getctime(path) or os.path.getmtime(path)
+                    except OSError:
+                        try:
+                            at = os.path.getmtime(path)
+                        except OSError:
+                            at = 0.0
+                item["at"] = at
                 # 同一句（hash 相同）可能用多个音色合成过：每个音色的音频都存在，
                 # 章节表要把它们都列出来，不能只保留一个。用 voices 数组记录全部。
                 if h in merged["entries"]:
@@ -2078,13 +2386,34 @@ class PrebuiltManager:
                     if voice and voice not in vs:
                         vs.append(voice)
                     # 当前音色优先作为默认 voice（播放时取它），其余音色仍在 voices 里
-                    if voice == preferred_voice:
+                    if voice == preferred_voice and not latest_first:
                         exist["voice"] = voice
+                    if latest_first:
+                        va = exist.setdefault("_voiceAt", {voice: float(exist.get("at") or 0)})
+                        if voice:
+                            va[voice] = max(va.get(voice, 0), at)
+                        # 按写入时间选出代表：voice/file/at 都换成最新那条，
+                        # 其余音色仍留在 voices 里（取音频走 hash 全局兜底）。
+                        if at > float(exist.get("at") or 0):
+                            saved_voices = exist.get("voices") or []
+                            saved_va = dict(va)
+                            exist.clear()
+                            exist.update(item)
+                            exist["voice"] = voice
+                            exist["voices"] = saved_voices
+                            exist["_voiceAt"] = saved_va
                     continue
-                item = dict(e or {})
                 item["voice"] = voice
                 item["voices"] = [voice] if voice else []
+                if latest_first:
+                    item["_voiceAt"] = {voice: at} if voice else {}
                 merged["entries"][h] = item
+        if latest_first:
+            for e in merged["entries"].values():
+                va = e.pop("_voiceAt", None) or {}
+                if va:
+                    # voices 按时间从新到旧：下载时第一个就是"最后出现的那条"
+                    e["voices"] = [v for v, _ in sorted(va.items(), key=lambda kv: -kv[1])]
         merged["chapters"] = [chapter_map[k] for k in sorted(chapter_map)]
         merged["total"] = max(merged["total"], len(merged["entries"]))
         merged["done"] = len(merged["entries"])
@@ -2372,6 +2701,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path == "/prebuilt/summary":
+            # 状态栏专用：只读 manifest + getsize，不 sniff_format，几 KB 秒回。
+            qs = parse_qs(urlparse(self.path).query)
+            book_id = (qs.get("bookId") or [""])[0]
+            self._json({"ok": True, "books": self.app.prebuilt.summary_books(book_id)})
+            return
         if path == "/prebuilt/list":
             self._json({"ok": True, "books": self.app.prebuilt.list_books()})
             return
@@ -2412,8 +2747,11 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             book_id = (qs.get("bookId") or [""])[0]
             voice = (qs.get("voice") or [""])[0]
+            # 先给老音频按文件创建时间补时间戳并写回清单（只加 at、不删文件），
+            # 再合并返回，手机端才能比出"电脑上最后那条"和新旧版本。
+            self.app.prebuilt.backfill_audio_times(book_id)
             self._json({"ok": True,
-                        "manifest": self.app.prebuilt.merged_manifest(book_id, voice)})
+                        "manifest": self.app.prebuilt.merged_manifest(book_id, voice, latest_first=True)})
             return
         if path == "/prebuilt/manifest":
             qs = parse_qs(urlparse(self.path).query)

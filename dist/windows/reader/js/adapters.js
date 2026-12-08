@@ -2065,8 +2065,10 @@
             doc.addEventListener('keydown', e => {
               if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
               const t = e.target;
-              // 与主文档一致：只有真正要打字的地方才让开，按钮/链接上按空格也切朗读
-              if (t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]')) return;
+              // 与主文档一致：只有真正要打字的地方才让开；按钮/复选框/滑块/下拉上
+              // 按空格也切朗读（preventDefault 会挡掉控件自身的默认行为）。
+              const typing = window.readerIsTypingTarget;
+              if (typing ? typing(t) : (t && t.closest && t.closest('textarea, [contenteditable="true"]'))) return;
               const k = String(e.key || '').toLowerCase();
               if (e.code === 'Space' || e.key === ' ') {
                 e.preventDefault();
@@ -3307,6 +3309,7 @@
       el.classList.add('active');
       activeSpeechText = text || el.textContent || '';
       this._crossPages = null;
+      this._epubBasePage = null;
       if (this.mode === 'page') {
         // epub.js 分页是把整章塞进 iframe、用 CSS columns 横向分栏，翻页靠外层
         // .epub-container 的 scrollLeft 按「一页宽」步进。scrollIntoView 只能纵向对齐，
@@ -3326,7 +3329,20 @@
           // 朗读长句跨页：测出句子在第几列/从哪个字进入下一页，播放按比例提前翻页。
           this._epubHost = host;
           this._epubPageW = pageW;
-          this._crossPages = measureSentencePages(el, doc.body, pageW);
+          const marks = measureSentencePages(el, doc.body, pageW);
+          // 关键：measureSentencePages 的页号基准是「逐字符 rect 减 padding」，和上面
+          // highlight 用的「offsetLeft / 页宽」差一页（实测大量句子 prog 页 = hi 页 -1）。
+          // progressPage 若直接用 marks 的绝对页号，会把刚 highlight 定位好的画面拉回
+          // 上一页，下一句又拉回来 —— 朗读照常走、画面却来回乱翻。把分界页统一平移到
+          // highlight 认定的 targetPage 基准：本句起读页 = targetPage，跨页分界按相对
+          // 偏移叠加，两套算法从此说的是同一页。
+          this._epubBasePage = targetPage;
+          if (marks && marks.length) {
+            const first = marks[0].page;
+            this._crossPages = marks.map(m => ({ page: targetPage + (m.page - first), fromRatio: m.fromRatio }));
+          } else {
+            this._crossPages = null;
+          }
         }
       } else {
         // 朗读定位要一步到位，绝不能用 el.scrollIntoView：
@@ -3448,8 +3464,12 @@
     progressPage(ratio) {
       if (this.mode !== 'page' || !this._crossPages || !this._epubHost || !this._epubPageW) return;
       const marks = this._crossPages;
-      let target = marks[0].page;
+      // 基准页以 highlight 定位为准，分界页只会 >= 基准；绝不往回翻，
+      // 否则播放进度会把 highlight 刚定位好的画面拉回上一页，来回乱跳。
+      const base = (this._epubBasePage != null ? this._epubBasePage : marks[0].page);
+      let target = base;
       for (const m of marks) if (ratio >= m.fromRatio && m.page > target) target = m.page;
+      if (target < base) target = base;
       const host = this._epubHost;
       const want = Math.max(0, target * this._epubPageW);
       if (Math.abs((host.scrollLeft || 0) - want) > 2) {

@@ -1,0 +1,348 @@
+/* ============================================================
+   B 版视觉皮肤（通用发布版 / general release skin）
+   加载顺序：styles.css 之后。只改外观，不改任何 DOM 结构、
+   id、class hook 与交互逻辑（app.js 一行不动）。
+   回退：删掉 index.html 里 skin-b.css 那一行即可。
+   ============================================================ */
+
+/* ---------- 1. 三套主题：B 版调色板，映射到现有变量名 ---------- */
+body[data-theme="dark"] {
+  --bg: #0e1014;
+  --panel: #15181e;
+  --panel-2: #1c2028;
+  --panel-3: #252a34;
+  --text: #eceef2;
+  --read-text: #d9dce2;
+  --muted: #8a92a0;
+  --faint: #5d6574;
+  --border: rgba(255, 255, 255, .07);
+  --border-strong: rgba(255, 255, 255, .16);
+  --accent: #8b8cff;
+  --accent-2: #a6a7ff;
+  --accent-soft: rgba(139, 140, 255, .15);
+  --on-accent: #10112a;
+  --danger: #ff7d7d;
+  --success: #4fd18b;
+  --warning: #f2bd4b;
+  --info: #5cc4ff;
+  --scroll-track: transparent;
+  --scroll-thumb: #2c313c;
+  --scroll-thumb-hover: #3b4250;
+  --shadow-pop: 0 20px 50px rgba(0, 0, 0, .55), 0 2px 8px rgba(0, 0, 0, .35);
+  --hl-read: rgba(242, 189, 75, .20);
+}
+
+body[data-theme="light"] {
+  --bg: #f4f5f8;
+  --panel: #ffffff;
+  --panel-2: #f2f3f7;
+  --panel-3: #e7e9ef;
+  --text: #171a21;
+  --read-text: #22252c;
+  --muted: #6a7180;
+  --faint: #a0a6b2;
+  --border: rgba(17, 24, 39, .08);
+  --border-strong: rgba(17, 24, 39, .18);
+  --accent: #5b5bd6;
+  --accent-2: #4a4ac4;
+  --accent-soft: rgba(91, 91, 214, .10);
+  --on-accent: #ffffff;
+  --danger: #d64545;
+  --success: #1f9d5a;
+  --warning: #b7791f;
+  --info: #0b84c6;
+  --scroll-track: transparent;
+  --scroll-thumb: #c7ccd6;
+  --scroll-thumb-hover: #aeb4c0;
+  --shadow-pop: 0 20px 50px rgba(17, 24, 39, .14), 0 2px 8px rgba(17, 24, 39, .06);
+  --hl-read: rgba(234, 179, 8, .22);
+}
+
+body[data-theme="sepia"] {
+  --bg: #efe5cf;
+  --panel: #f6eedb;
+  --panel-2: #ebdfc3;
+  --panel-3: #e1d2b0;
+  --text: #3f3324;
+  --read-text: #45382a;
+  --muted: #85745a;
+  --faint: #b3a283;
+  --border: rgba(80, 58, 25, .12);
+  --border-strong: rgba(80, 58, 25, .24);
+  --accent: #a2552a;
+  --accent-2: #8c4720;
+  --accent-soft: rgba(162, 85, 42, .12);
+  --on-accent: #fff8ee;
+  --danger: #b3402f;
+  --success: #5c7d2e;
+  --warning: #a2552a;
+  --info: #2f6f8f;
+  --scroll-track: transparent;
+  --scroll-thumb: #c8b48c;
+  --scroll-thumb-hover: #b09c73;
+  --shadow-pop: 0 20px 50px rgba(70, 50, 20, .18), 0 2px 8px rgba(70, 50, 20, .08);
+  --hl-read: rgba(200, 140, 40, .22);
+}
+
+/* ---------- 2. 全局字体 / 圆角 / 滚动条 ---------- */
+:root {
+  --b-r-sm: 10px;
+  --b-r-md: 14px;
+  --b-r-lg: 20px;
+  --b-ease: cubic-bezier(.2, .8, .2, 1);
+}
+* { box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+/* B 版显示细滚动条（原 styles.css 全局隐藏，这里在面板/列表区域恢复） */
+::-webkit-scrollbar { width: 8px; height: 8px; display: block; background: transparent; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); background-clip: padding-box; }
+* { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+
+/* ---------- 3. 按钮 / 控件统一为胶囊圆角 ---------- */
+.icon-btn, .tool-btn, .mini-btn, .nav-btn, .ctrl-btn {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  transition: background .15s, border-color .15s, transform .1s, filter .15s;
+}
+.icon-btn:hover, .tool-btn:hover, .mini-btn:hover, .nav-btn:hover, .ctrl-btn:hover {
+  background: var(--panel-3);
+  border-color: var(--border-strong);
+}
+.tool-btn:active, .mini-btn:active, .nav-btn:active, .ctrl-btn:active { transform: scale(.96); }
+.tool-btn { padding: 0 14px; height: 32px; }
+.mini-btn { padding: 0 12px; height: 30px; border-radius: 999px; font-weight: 600; }
+.mini-btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.mini-btn.primary:hover { filter: brightness(1.07); background: var(--accent); }
+.mini-btn.danger { color: var(--danger); border-color: var(--border); }
+.nav-btn { padding: 0 12px; height: 30px; }
+
+/* 下拉 / 输入统一圆角 */
+select, input[type="text"], input[type="search"], .voice-select {
+  border-radius: var(--b-r-sm);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  outline: none;
+}
+select:focus, input[type="text"]:focus, input[type="search"]:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* ---------- 4. 顶栏轻量化 ---------- */
+#toolbar {
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  padding: 0 16px;
+}
+.book-title { font-weight: 700; color: var(--text); font-size: 15px; }
+/* 顶栏通知红点 */
+.info-dot { box-shadow: 0 0 0 2px var(--panel); }
+
+/* ---------- 5. 侧栏标签 → B 版图标导航（图标 + 文字） ---------- */
+#sidebar {
+  width: 288px;
+  flex-basis: 288px;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+}
+#side-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.tab {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 2px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  border-radius: var(--b-r-md);
+  color: var(--muted);
+  transition: color .15s, background .15s;
+}
+.tab::before {
+  content: "";
+  width: 20px;
+  height: 20px;
+  background: currentColor;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+  -webkit-mask-position: center; mask-position: center;
+  -webkit-mask-size: contain; mask-size: contain;
+}
+/* 各标签线性图标（内联 SVG mask，随 currentColor 变色） */
+.tab[data-panel="library"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19V5a1 1 0 011-1h3a1 1 0 011 1v14a1 1 0 01-1 1H5a1 1 0 01-1-1zM10 19V5a1 1 0 011-1h3a1 1 0 011 1v14a1 1 0 01-1 1h-3a1 1 0 01-1-1z'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 19V5a1 1 0 011-1h3a1 1 0 011 1v14a1 1 0 01-1 1H5a1 1 0 01-1-1zM10 19V5a1 1 0 011-1h3a1 1 0 011 1v14a1 1 0 01-1 1h-3a1 1 0 01-1-1z'/%3E%3C/svg%3E"); }
+.tab[data-panel="toc"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01'/%3E%3C/svg%3E"); }
+.tab[data-panel="bookmarks"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M6 4h12v16l-6-4-6 4z'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M6 4h12v16l-6-4-6 4z'/%3E%3C/svg%3E"); }
+.tab[data-panel="history"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E"); }
+.tab[data-panel="ai"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 15v-3a8 8 0 0116 0v3'/%3E%3Crect x='3' y='14' width='5' height='7' rx='2'/%3E%3Crect x='16' y='14' width='5' height='7' rx='2'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 15v-3a8 8 0 0116 0v3'/%3E%3Crect x='3' y='14' width='5' height='7' rx='2'/%3E%3Crect x='16' y='14' width='5' height='7' rx='2'/%3E%3C/svg%3E"); }
+.tab[data-panel="sync"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 01-15 6.7L3 16M3 12a9 9 0 0115-6.7L21 8M21 3v5h-5M3 21v-5h5'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 01-15 6.7L3 16M3 12a9 9 0 0115-6.7L21 8M21 3v5h-5M3 21v-5h5'/%3E%3C/svg%3E"); }
+.tab[data-panel="general"]::before { -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Cpath d='M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z'/%3E%3C/svg%3E"); mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Cpath d='M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z'/%3E%3C/svg%3E"); }
+.tab:hover { color: var(--text); background: var(--panel-2); }
+.tab.active { color: var(--accent); background: var(--accent-soft); border-color: transparent; font-weight: 700; }
+
+/* ---------- 6. 面板内容：B 版卡片 / 分段控件 ---------- */
+.panel { padding: 12px 14px 16px; }
+.panel-head { font-weight: 700; font-size: 15px; margin: 4px 0 12px; }
+.badge { border-radius: 999px; font-weight: 600; }
+.hint { font-size: 12.5px; }
+.search-input {
+  border-radius: 999px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* 列表项：B 版圆角卡片 + 左侧当前色条 */
+.list-item {
+  border-radius: var(--b-r-md);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  padding: 10px 12px;
+  transition: background .15s, border-color .15s, transform .1s;
+}
+.list-item:active { transform: scale(.99); }
+.list-item.active {
+  border-color: transparent;
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.item-title { font-weight: 600; font-size: 13.5px; }
+
+/* 折叠块：B 版卡片式 */
+details {
+  border-radius: var(--b-r-md);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+details > summary { border-radius: var(--b-r-md); }
+.panel[data-panel="ai"] details.tts-control-fold,
+.panel[data-panel="ai"] details.prebuilt-block,
+.panel[data-panel="ai"] details.tts-settings,
+details.sync-advanced {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--b-r-md);
+  overflow: hidden;
+}
+
+/* ---------- 7. 书架：B 版封面网格 ---------- */
+#book-list.list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 16px 12px;
+  align-content: start;
+  padding: 4px 2px 12px;
+  overflow-y: auto;
+}
+#book-list .list-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+}
+#book-list .list-item:hover { transform: none; }
+#book-list .list-item.active { box-shadow: none; background: transparent; }
+/* 书封：用 item-main 左上角造一个 3:4.2 的渐变封面色块 */
+#book-list .list-item .item-main {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 4.2;
+  border-radius: 6px 10px 10px 6px;
+  overflow: hidden;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: linear-gradient(150deg, var(--accent) 0%, var(--panel-3) 130%);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, .25);
+  transition: transform .2s var(--b-ease), box-shadow .2s;
+}
+#book-list .list-item:nth-child(6n+2) .item-main { background: linear-gradient(150deg, #5b8def, #2b3f66); }
+#book-list .list-item:nth-child(6n+3) .item-main { background: linear-gradient(150deg, #e0736b, #6b2b34); }
+#book-list .list-item:nth-child(6n+4) .item-main { background: linear-gradient(150deg, #4fb98a, #205244); }
+#book-list .list-item:nth-child(6n+5) .item-main { background: linear-gradient(150deg, #b179d6, #4b2b66); }
+#book-list .list-item:nth-child(6n+6) .item-main { background: linear-gradient(150deg, #d9a441, #6b4a1f); }
+#book-list .list-item:hover .item-main { transform: translateY(-3px); box-shadow: 0 14px 28px rgba(0, 0, 0, .35); }
+#book-list .list-item .item-main::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px;
+  background: linear-gradient(90deg, rgba(0, 0, 0, .3), rgba(255, 255, 255, .1) 60%, transparent);
+}
+#book-list .item-title {
+  position: relative; z-index: 1;
+  color: #fff; font-size: 13px; font-weight: 700; line-height: 1.35;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .3);
+  white-space: normal; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+#book-list .item-sub {
+  position: absolute; right: 8px; top: 8px; z-index: 1;
+  color: rgba(255, 255, 255, .85); font-size: 9px; font-weight: 700;
+  background: rgba(0, 0, 0, .28); border-radius: 4px; padding: 2px 6px; margin: 0;
+}
+/* 探测/改名：悬浮在封面右下角，小胶囊，hover 整本书才显形（B 版「更多」的位置） */
+#book-list .item-action {
+  position: absolute; right: 6px; bottom: 6px; z-index: 2;
+  color: #fff; font-size: 10px; font-weight: 600; padding: 3px 8px;
+  border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
+  background: rgba(0,0,0,.45); backdrop-filter: blur(4px);
+  opacity: 1; transition: background .15s;
+  margin: 0;
+}
+#book-list .item-action:hover { background: rgba(0,0,0,.7); }
+#book-list .item-action + .item-action { right: 52px; }
+#book-list .list-item.active .item-main { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent), 0 8px 18px rgba(0, 0, 0, .3); }
+
+/* ---------- 8. 阅读区：纸张质感 + 轻量翻页条 ---------- */
+#reader { background: var(--bg); }
+#reader-header {
+  border-bottom: 1px solid var(--border);
+  gap: 6px;
+  padding: 8px 12px;
+}
+#location-label { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 正文纸张（仅按页模式、非 EPUB iframe 时给柔和背景；不动分页尺寸逻辑） */
+#content:not(.epub-content).page-mode {
+  border-radius: 6px;
+}
+
+/* ---------- 9. 朗读面板细节：活动条 / 详情 ---------- */
+.ai-activity-bar { border-radius: var(--b-r-md); }
+.ai-current-detail { border-radius: var(--b-r-md); }
+.play-btn { border-radius: 999px !important; background: var(--accent); color: var(--on-accent); }
+
+/* ---------- 10. 弹层统一阴影圆角 ---------- */
+.info-center, .search-bar, .look-float, .speed-float, .copy-float,
+.more-sheet, .update-dialog .update-card, .mm-overlay .mm-card {
+  border: 1px solid var(--border) !important;
+  box-shadow: var(--shadow-pop);
+  border-radius: var(--b-r-lg) !important;
+}
+.info-center, .search-bar, .look-float, .speed-float, .copy-float, .more-sheet { background: var(--elev, var(--panel)) !important; }
+
+/* ---------- 11. 已读黄标跟随主题 ---------- */
+#content .tts-unit.read { background: linear-gradient(transparent 55%, var(--hl-read) 55%); }
+#content .tts-unit.pb-done { box-shadow: inset 0 -2px 0 var(--success); }
+
+/* ---------- 12. 手机端：底部导航 B 版胶囊高亮 ---------- */
+#bottom-nav { border-top: 1px solid var(--border); }
+#bottom-nav button[data-panel] { border-radius: var(--b-r-md); color: var(--muted); }
+#bottom-nav button.active { color: var(--accent); }
+#bottom-nav button.active .nav-ico { background: var(--accent-soft); border-radius: 999px; }
+.more-sheet button { border-radius: var(--b-r-md); }

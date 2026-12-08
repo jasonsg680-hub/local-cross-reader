@@ -114,7 +114,10 @@ window.BookStore = (function () {
         tx.objectStore('prebuiltMeta').put({
           key: item.key, bookId: item.bookId, voice: item.voice, hash: item.hash,
           text: item.text, size: item.size, duration: item.duration,
-          format: item.format, mime: item.mime, downloadedAt: item.downloadedAt
+          format: item.format, mime: item.mime, downloadedAt: item.downloadedAt,
+          // 版本比对用：轻量表不存 blob，但必须记住这条音频对应的电脑端写入时间，
+          // 否则下载端读不到 remoteAt，换音色重做后会一直认为本机是最新版。
+          remoteAt: item.remoteAt, remoteVoice: item.remoteVoice
         });
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error || new Error('预合成写入失败'));
@@ -133,6 +136,19 @@ window.BookStore = (function () {
         const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
         return store.getAll(range);
       }, 'prebuiltMeta');
+    },
+    // 按 key 精确删掉几条（替换下载时清同句老 key：音频表和轻量元数据表一起删）。
+    deletePrebuilt(keys) {
+      const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean);
+      if (!list.length) return Promise.resolve(0);
+      return open().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(['prebuilt', 'prebuiltMeta'], 'readwrite');
+        const a = tx.objectStore('prebuilt'), b = tx.objectStore('prebuiltMeta');
+        list.forEach(k => { a.delete(k); b.delete(k); });
+        tx.oncomplete = () => resolve(list.length);
+        tx.onerror = () => reject(tx.error || new Error('预合成删除失败'));
+        tx.onabort = () => reject(tx.error || new Error('预合成删除中止'));
+      }));
     },
     clearPrebuilt(prefix) {
       const meta = () => run('readwrite', store => store.clear(), 'prebuiltMeta');

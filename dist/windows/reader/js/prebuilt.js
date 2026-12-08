@@ -19,9 +19,9 @@ window.Prebuilt = (function () {
   // 带超时的本地服务请求：手机进朗读面板时会并发查 8766，电脑没开机/不同网段时
   // fetch 没有超时会干等系统级 TCP 超时（实测数秒），表现就是「点进朗读卡一下」。
   // 这里统一 1.5 秒超时，失败快速返回空，让已下载缓存/实时合成照常工作。
-  function apiFetch(url, options) {
+  function apiFetch(url, options, timeoutMs) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), Number(timeoutMs) || 1500) : null;
     let p;
     try {
       p = fetch(url, controller ? Object.assign({}, options || {}, { signal: controller.signal }) : (options || {}));
@@ -30,6 +30,58 @@ window.Prebuilt = (function () {
       return Promise.reject(e);
     }
     return p.finally(() => { if (timer) clearTimeout(timer); });
+  }
+
+  // 状态栏专用的轻量清单：服务端只读 manifest + getsize，几 KB 秒回。
+  // 完整 /prebuilt/list 要逐句嗅探 3.9 万个音频的格式（实测 7 秒），
+  // 手机端 1.5 秒超时必然拉不到，所以状态显示绝不能依赖它。
+  // 桌面端仍走 8765 的清单文件（零依赖 8766，语音服务没起也能显示状态）。
+  let summaryInflight = null, summaryAt = 0, summaryCache = null;
+  async function summary(bookId) {
+    const key = apiBase() + '|' + String(bookId || '');
+    const now = Date.now();
+    if (summaryCache && summaryCache.key === key && now - summaryAt < 2000) return summaryCache.books;
+    if (summaryInflight && summaryInflight.key === key) return summaryInflight.p;
+    const p = (async () => {
+      try {
+        const r = await apiFetch(apiBase() + '/prebuilt/summary?bookId=' +
+          encodeURIComponent(bookId || ''), null, 4000);
+        if (!r.ok) return null;
+        const d = await r.json();
+        return (d && d.books) || [];
+      } catch (e) { return null; }
+    })();
+    summaryInflight = { key, p };
+    try {
+      const books = await p;
+      if (books) { summaryCache = { key, books }; summaryAt = Date.now(); }
+      return books;
+    } finally { if (summaryInflight && summaryInflight.key === key) summaryInflight = null; }
+  }
+
+  // 状态栏统一入口：桌面端从 8765 清单文件聚合（语音服务没起也能看状态），
+  // 手机端才走 8766 轻量接口。两端都返回 {bookId,voice,total,done,...} 数组。
+  async function statusBooks(bookId) {
+    if (!isDesktopShell()) {
+      const books = await summary(bookId);
+      return books || [];
+    }
+    const all = await loadDesktopManifests();
+    if (!all) return [];
+    const mine = all.filter(x => String(x.manifest.bookId || '') === String(bookId || ''));
+    return mine.map(x => {
+      const m = x.manifest;
+      const entries = m.entries || {};
+      let bytes = 0;
+      Object.keys(entries).forEach(h => { bytes += Number(entries[h].size || 0); });
+      return {
+        bookId: m.bookId, bookName: m.bookName, voice: m.voice,
+        total: Number(m.total || 0), done: Object.keys(entries).length,
+        createdAt: Number(m.createdAt || 0), updatedAt: Number(m.updatedAt || 0),
+        bytes: bytes, entryCount: Object.keys(entries).length,
+        missing: Math.max(0, Number(m.total || 0) - Object.keys(entries).length)
+      };
+    });
   }
 
   // 电脑端从 exe 自带 8765 读取全部预合成清单原文，一次拉取、短 TTL 缓存。
@@ -255,10 +307,9 @@ window.Prebuilt = (function () {
     if (voiceProbedAt[bookId] && Date.now() - voiceProbedAt[bookId] < 10000) return '';
     voiceProbedAt[bookId] = Date.now();
     try {
-      const resp = await apiFetch(apiBase() + '/prebuilt/list');
-      if (!resp.ok) return '';
-      const data = await resp.json();
-      const matches = (data.books || []).filter(b => b && String(b.bookId) === String(bookId));
+      const books = await summary(bookId);
+      if (!books) return '';
+      const matches = books.filter(b => b && String(b.bookId) === String(bookId));
       if (!matches.length) return '';
       matches.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || (b.done || 0) - (a.done || 0));
       const v = matches[0].voice || '';
@@ -611,7 +662,7 @@ window.Prebuilt = (function () {
       statusProbeAt[bookId] = now;
       let books = [];
       try {
-        const all = await list();
+        const all = await summary(bookId);
         books = (all || []).filter(b => b && String(b.bookId) === String(bookId || ''));
       } catch (e) { /* ignore */ }
       for (const b of books) {
@@ -688,7 +739,9 @@ window.Prebuilt = (function () {
         });
       }
       try {
-        const resp = await apiFetch(apiBase() + '/prebuilt/list');
+        // 完整清单要逐句嗅探格式（实测 7 秒），下载/章节表需要它，放宽到 12 秒；
+        // 状态栏不走这里，走上面的 /prebuilt/summary。
+        const resp = await apiFetch(apiBase() + '/prebuilt/list', null, 12000);
         if (!resp.ok) return [];
         const data = await resp.json();
         return (data && data.books) || [];
@@ -799,6 +852,20 @@ window.Prebuilt = (function () {
   function localBookPrefix(bookId) {
     return (bookId || '') + '|';
   }
+  // listPrebuilt 读的是轻量元数据表 prebuiltMeta（故意不存 blob），
+  // 所以「本机是否已有这句」只能看有没有这条元数据，不能看 item.blob——
+  // 真机上 item.blob 恒为 undefined，旧判定会让每次下载都从头重下。
+  function isCached(item) { return !!(item && item.hash); }
+  // 本机这份音频对应的「电脑端版本」。
+  // 新版缓存记了 remoteAt（电脑写入时间），直接用它；升级前下载的老缓存没有这个字段，
+  // 就回退用 downloadedAt（本机下载时刻）——老缓存是在电脑音频写入之后才下的，
+  // 若当成版本 0 会让整本书每句都被判成「电脑更新了」，一按下载就全本重下。
+  // 电脑后面真换音色重做时 at 会更新（晚于 downloadedAt），仍能正确触发替换。
+  function cachedRemoteAt(item) {
+    if (!item) return 0;
+    const r = Number(item.remoteAt || 0);
+    return r > 0 ? r : Number(item.downloadedAt || 0);
+  }
 
   // 本次会话内的 Blob URL 缓存：同一句反复点朗读不再重复下载/解码，
   // 避免"已预合成但点开仍要等一下"的短暂延迟。切书/换音色时清空。
@@ -906,33 +973,35 @@ window.Prebuilt = (function () {
     if (!window.BookStore || !BookStore.listPrebuilt) return empty;
     try {
       const list = await BookStore.listPrebuilt(voice === '*' ? localBookPrefix(bookId) : localPrefix(bookId, voice)) || [];
-      let bytes = 0;
-      const hashes = new Set();
-      const formats = {};
+      // 同一句可能同时留有老 key(书|音色|hash) 和新 key(书|*|hash)：
+      // 按 hash 去重，条数/字节/格式都只算每个 hash 一份，否则「已下载 2/1 句」会超 100%。
+      const byHash = new Map();
       list.forEach(item => {
-        if (!item || !item.hash) return;
+        if (!isCached(item)) return;
+        const prev = byHash.get(item.hash);
+        if (!prev || Number(item.downloadedAt || 0) >= Number(prev.downloadedAt || 0)) byHash.set(item.hash, item);
+      });
+      let bytes = 0;
+      const formats = {};
+      byHash.forEach(item => {
         bytes += Number(item.size || 0);
-        hashes.add(item.hash);
         // 旧缓存条目没有 format 字段时，从已存的 Blob MIME 反推，避免误显示成「其他格式」
         let f = item.format || '';
-        if (!f && item.blob && item.blob.type) {
+        if (!f && item.mime) {
           const byMime = { 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg', 'audio/flac': 'flac' };
-          f = byMime[item.blob.type] || '';
+          f = byMime[item.mime] || '';
         }
         f = f || 'bin';
         formats[f] = (formats[f] || 0) + 1;
       });
-      return { count: list.length, bytes: bytes, hashes: hashes, formats: formats };
+      return { count: byHash.size, bytes: bytes, hashes: new Set(byHash.keys()), formats: formats };
     } catch (e) { return empty; }
   }
 
   // 本机已下载的音频数量（当前书 + 音色）
   async function localCount(bookId, voice) {
-    if (!window.BookStore || !BookStore.listPrebuilt) return 0;
-    try {
-      const list = await BookStore.listPrebuilt(voice === '*' ? localBookPrefix(bookId) : localPrefix(bookId, voice));
-      return (list || []).length;
-    } catch (e) { return 0; }
+    const info = await localInfo(bookId, voice);
+    return info.count;
   }
 
   // 删除某本书的所有本机预合成缓存，并清掉与它相关的内存/持久化索引。
@@ -1007,32 +1076,71 @@ window.Prebuilt = (function () {
     if (!window.BookStore || !BookStore.listPrebuilt) return [];
     try {
       const list = await BookStore.listPrebuilt(voice === '*' ? localBookPrefix(bookId) : localPrefix(bookId, voice));
-      return (list || []).map(item => norm(item && item.text)).filter(Boolean);
+      const seen = new Set();
+      const out = [];
+      (list || []).forEach(item => {
+        if (!isCached(item) || seen.has(item.hash)) return;
+        seen.add(item.hash);
+        const t = norm(item.text);
+        if (t) out.push(t);
+      });
+      return out;
     } catch (e) { return []; }
   }
 
-  // 把当前书在电脑上已合成好的音频下载到本机；每项 {hash,text}。
-  // onProgress(done, total) 用于界面显示进度；返回 {downloaded, skipped, failed}。
+  // 下载取消开关：手动「取消下载」和后台自动下载共用一个，
+  // 点一下就停在当前句，已经下好的保留。每次开始下载前 reset。
+  let downloadCancelled = false;
+  function resetDownloadCancel() { downloadCancelled = false; }
+  function cancelDownload() { downloadCancelled = true; }
+
+  // 把当前书在电脑上已合成好的音频下载到本机；每项 {hash,text,at,voice,voices}。
+  // onProgress(done, total) 用于界面显示进度；返回 {downloaded, skipped, failed, total, cancelled}。
   async function downloadLocal(bookId, voice, entries, onProgress) {
     if (!window.BookStore || !BookStore.putPrebuilt) throw new Error('本机不支持离线音频缓存');
     const list = Array.isArray(entries) ? entries : [];
-    let downloaded = 0, skipped = 0, failed = 0;
+    let downloaded = 0, skipped = 0, failed = 0, replaced = 0, cancelled = false;
+    // 一次扫描建索引：本机缓存统一按「书|*|hash」存，但老版本自动下载
+    // 存过「书|音色|hash」，这里一起认，避免换 key 后同一句重复下载。
+    const cachedByHash = new Map();
+    const oldKeysByHash = new Map();
+    try {
+      const cached = await BookStore.listPrebuilt(localBookPrefix(bookId)) || [];
+      cached.forEach(item => {
+        if (!isCached(item)) return;
+        const prev = cachedByHash.get(item.hash);
+        if (!prev || Number(item.downloadedAt || 0) >= Number(prev.downloadedAt || 0)) cachedByHash.set(item.hash, item);
+        const arr = oldKeysByHash.get(item.hash) || [];
+        if (item.key) arr.push(item.key);
+        oldKeysByHash.set(item.hash, arr);
+      });
+    } catch (e) { /* 读不到时就当本机没有 */ }
     for (let i = 0; i < list.length; i++) {
+      if (downloadCancelled) { cancelled = true; break; }
       const item = list[i] || {};
       const h = item.hash;
       if (!h) continue;
-      // 本机缓存仍按 voice='*' 统一存，但取文件必须用这条音频的真实音色：
-      // 合并清单里同一本书混了多个音色，旧 8766 不支持 voice='*' 全局兜底，
-      // 直接拿 '*' 请求会全部 404（表现为「已下载 0 句，失败 N 句」）。
-      const key = localKey(bookId, voice, h);
+      // 统一 key：手动/自动下载都存「书|*|hash」，同一本同一句只有一份。
+      const key = localKey(bookId, '*', h);
       try {
-        const old = await BookStore.getPrebuilt(key);
-        if (old && old.blob) { skipped += 1; if (onProgress) onProgress(i + 1, list.length); continue; }
+        const old = cachedByHash.get(h);
+        const remoteAt = Number(item.at || 0);
+        const oldAt = cachedRemoteAt(old);
+        // 本机已有且版本和电脑「最后那条」一致才跳过；电脑更新过就覆盖替换。
+        // remoteAt=0（老清单没时间戳）时按老行为跳过，避免每次都重下。
+        if (isCached(old) && (!remoteAt || oldAt >= remoteAt)) {
+          skipped += 1;
+          if (onProgress) onProgress(i + 1, list.length);
+          continue;
+        }
+        // 取文件必须用这条音频的真实音色：合并清单里同一本书混了多个音色，
+        // 旧 8766 不支持 voice='*' 全局兜底，直接拿 '*' 请求会全部 404。
+        // 服务端 manifest-all 已把 voices 按写入时间从新到旧排好，先试即最新。
         const voices = [];
         const addVoice = v => { if (v && voices.indexOf(v) < 0) voices.push(v); };
-        if (voice && voice !== '*') addVoice(voice);
         addVoice(item.voice);
         (item.voices || []).forEach(addVoice);
+        if (voice && voice !== '*') addVoice(voice);
         if (voice === '*') addVoice('*');
         let resp = null;
         for (const v of voices) {
@@ -1045,19 +1153,30 @@ window.Prebuilt = (function () {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const fixed = await fixBlobType(await resp.blob());
         if (!fixed.blob || fixed.blob.size < 100) throw new Error('音频为空');
-        await BookStore.putPrebuilt({
-          key: key, bookId: bookId, voice: voice, hash: h,
+        const saved = {
+          key: key, bookId: bookId, voice: '*', hash: h,
           text: item.text || '', size: fixed.blob.size, blob: fixed.blob,
-          format: fixed.format, mime: fixed.blob.type, downloadedAt: Date.now()
-        });
+          format: fixed.format, mime: fixed.blob.type, downloadedAt: Date.now(),
+          remoteAt: remoteAt, remoteVoice: item.voice || ''
+        };
+        await BookStore.putPrebuilt(saved);
+        // 同一句的老 key（书|音色|hash）一并删掉，从根上消除「一句两份」，
+        // 否则本机条数会按条目数虚高、甚至出现「已下载 2/1 句」。
+        const stale = (oldKeysByHash.get(h) || []).filter(k => k && k !== key);
+        if (stale.length && BookStore.deletePrebuilt) {
+          try { await BookStore.deletePrebuilt(stale); } catch (e2) { /* 删不掉也不影响播放 */ }
+        }
+        cachedByHash.set(h, saved);
+        oldKeysByHash.set(h, [key]);
         downloaded += 1;
+        if (isCached(old)) replaced += 1;
       } catch (e) {
         failed += 1;
         logDownloadError(h, e);
       }
       if (onProgress) onProgress(i + 1, list.length);
     }
-    return { downloaded, skipped, failed, total: list.length };
+    return { downloaded, skipped, failed, replaced, total: list.length, cancelled };
   }
   function logDownloadError(h, e) {
     try { console.warn('预合成音频下载失败 ' + h, e); } catch (_) {}
@@ -1103,15 +1222,17 @@ window.Prebuilt = (function () {
 
   // 扫描电脑端预合成，本机没这本书就先拉书（限量），再把新增音频增量下载到本机。
   // perBookLimit 限制每本每轮下载多少句；newBookLimit 限制每轮拉几本新书，避免一次占满流量。
-  // 返回 {scanned, books, downloaded, failed, bytes, newBooks}。
+  // 返回 {scanned, books, downloaded, replaced, failed, bytes, newBooks}。
   async function autoDownload(perBookLimit, newBookLimit, onNotice) {
-    if (autoRunning || !autoEnabled()) return { scanned: 0, books: 0, downloaded: 0, failed: 0, bytes: 0, newBooks: 0 };
+    if (autoRunning || !autoEnabled()) return { scanned: 0, books: 0, downloaded: 0, replaced: 0, failed: 0, bytes: 0, newBooks: 0, cancelled: false };
     autoRunning = true;
+    resetDownloadCancel();
     const notice = typeof onNotice === 'function' ? onNotice : () => {};
     const limit = Math.max(1, Number(perBookLimit) || 40);
     const bookCap = Math.max(0, Number(newBookLimit) === 0 ? 0 : (Number(newBookLimit) || 2));
-    const out = { scanned: 0, books: 0, downloaded: 0, failed: 0, bytes: 0, newBooks: 0 };
+    const out = { scanned: 0, books: 0, downloaded: 0, replaced: 0, failed: 0, bytes: 0, newBooks: 0, cancelled: false };
     let noticeStarted = false;
+    const seenBooks = new Set();
     try {
       const resp = await fetch(apiBase() + '/prebuilt/list');
       if (!resp.ok) return out;
@@ -1132,7 +1253,9 @@ window.Prebuilt = (function () {
       remoteBooks.forEach(x => { if (x && x.id) remoteById.set(x.id, x); });
 
       for (const b of remote) {
-        if (!b || !b.bookId) continue;
+        if (downloadCancelled) { out.cancelled = true; break; }
+        if (!b || !b.bookId || seenBooks.has(b.bookId)) continue;
+        seenBooks.add(b.bookId);
         const voice = b.voice || '';
         const hashes = Array.isArray(b.hashes) ? b.hashes : [];
         if (!hashes.length) continue;
@@ -1150,37 +1273,50 @@ window.Prebuilt = (function () {
           } catch (e) { /* 拉书失败则跳过这本书的音频 */ continue; }
         }
 
-        const prefix = localPrefix(b.bookId, voice);
-        let have = new Set();
+        // 缓存统一按整本书扫描（历史上有「书|音色|hash」的旧 key，也一并认）
+        const have = new Map();
         try {
-          const cached = await BookStore.listPrebuilt(prefix) || [];
-          cached.forEach(item => have.add(item && item.hash));
-        } catch (e) { have = new Set(); }
+          const cached = await BookStore.listPrebuilt(localBookPrefix(b.bookId)) || [];
+          cached.forEach(item => { if (item && item.hash) have.set(item.hash, item); });
+        } catch (e) { /* 读不到当本机没有 */ }
 
-        // 用清单补齐每句的原文，供本机划出已下载的句子（下载 URL 只需 hash）
-        let textByHash = {};
+        // 合并清单取每句时间最新的那条（含 at 和按新到旧排好的 voices），
+        // 本机版本比它旧就补下并覆盖，不再"有 hash 就永远跳过"。
+        let remoteEntries = {};
         try {
-          const m = await manifest(b.bookId, voice);
-          const entries = (m && m.entries) || {};
-          hashes.forEach(h => { textByHash[h] = (entries[h] || {}).text || ''; });
-        } catch (e) { /* 清单取不到时照常下载，只是不带原文 */ }
+          const m = await manifestAll(b.bookId, voice);
+          remoteEntries = (m && m.entries) || {};
+        } catch (e) { /* 清单取不到时照常下载，只是不带原文/音色 */ }
 
-        const pending = hashes.filter(h => h && !have.has(h)).slice(0, limit);
+        const pending = hashes.filter(h => h).filter(h => {
+          const e = remoteEntries[h] || {};
+          const at = Number(e.at || 0);
+          const old = have.get(h);
+          return !(isCached(old) && (!at || cachedRemoteAt(old) >= at));
+        }).slice(0, limit);
         if (!pending.length) continue;
+        if (downloadCancelled) { out.cancelled = true; break; }
         if (!noticeStarted) {
           noticeStarted = true;
           notice('start', { count: pending.length, name: briefBookName(b.bookId, b.bookName, localMap) });
         }
         out.books += 1;
-        const entries = pending.map(h => ({ hash: h, text: textByHash[h] || '',
-          voice: b.voice || '', voices: b.voice ? [b.voice] : [] }));
-        const r = await downloadLocal(b.bookId, voice, entries, null);
+        const entries = pending.map(h => {
+          const e = remoteEntries[h] || {};
+          const voices = Array.isArray(e.voices) ? e.voices.slice() : [];
+          if (e.voice && voices.indexOf(e.voice) < 0) voices.unshift(e.voice);
+          return { hash: h, text: e.text || '', at: Number(e.at || 0),
+                   voice: voices[0] || '', voices: voices };
+        });
+        const r = await downloadLocal(b.bookId, '*', entries, null);
         out.downloaded += r.downloaded;
+        out.replaced += r.replaced || 0;
         out.failed += r.failed;
-        const newSaved = await localInfo(b.bookId, voice);
+        if (r.cancelled) { out.cancelled = true; break; }
+        const newSaved = await localInfo(b.bookId, '*');
         out.bytes += newSaved.bytes;
         // 记录已同步水位（完成的 hash 数），下次只比差集，不重复下载
-        const mk = b.bookId + '|' + voice;
+        const mk = b.bookId + '|*';
         if (!meta[mk] || meta[mk] !== newSaved.count) { meta[mk] = newSaved.count; metaChanged = true; }
       }
       if (metaChanged) writeAutoMeta(meta);
@@ -1193,35 +1329,39 @@ window.Prebuilt = (function () {
     }
   }
 
-  // 当前书在电脑上已合成、但本机还没下载的条目
+  // 当前书在电脑上已合成、但本机还没下载（或本机版本比电脑旧）的条目
   async function pendingLocal(bookId, voice, manifest) {
     const entries = (manifest && manifest.entries) || {};
-    const have = new Set();
+    const have = new Map();
     if (window.BookStore && BookStore.listPrebuilt) {
       try {
-        const cached = await BookStore.listPrebuilt(voice === '*' ? localBookPrefix(bookId) : localPrefix(bookId, voice));
-        (cached || []).forEach(item => have.add(item && item.hash));
+        const cached = await BookStore.listPrebuilt(localBookPrefix(bookId));
+        (cached || []).forEach(item => { if (item && item.hash) have.set(item.hash, item); });
       } catch (e) { /* ignore */ }
     }
     const out = [];
     Object.keys(entries).forEach(h => {
-      if (have.has(h)) return;
       const e = entries[h] || {};
+      const at = Number(e.at || 0);
+      const old = have.get(h);
+      // 本机已有且和电脑「最后那条」版本一致才跳过；电脑更新过就重新下载替换。
+      if (isCached(old) && (!at || cachedRemoteAt(old) >= at)) return;
       // 合并清单 voice='*' 时也必须带真实音色，下载接口按它取文件。
+      // 服务端已按写入时间把 voices 排成"最新在前"，首位就是最后出现的那条。
       const voices = Array.isArray(e.voices) ? e.voices.slice() : [];
       if (e.voice && voices.indexOf(e.voice) < 0) voices.unshift(e.voice);
-      out.push({ hash: h, text: e.text || '', duration: e.duration || 0,
+      out.push({ hash: h, text: e.text || '', duration: e.duration || 0, at: at,
         voices: voices, voice: voices[0] || '' });
     });
     return out;
   }
 
   return {
-    norm, manifest, manifestAll, aggregate, list, load, hashForText, isCoveredByNext, status, audioUrl, start, cancel, cancelBeacon,
+    norm, manifest, manifestAll, aggregate, list, summary, statusBooks, load, hashForText, isCoveredByNext, status, audioUrl, start, cancel, cancelBeacon,
     fetchAudioBlob, clearAudioCache, apiBase, localKey, localPrefix, localBookPrefix, localCount, localTexts, downloadLocal, pendingLocal,
     removeLocal, removeRemote,
     manifestBytes, formatBytes, formatLabel, fixBlobType, localInfo,
-    autoDownload, autoEnabled, setAutoEnabled,
+    autoDownload, autoEnabled, setAutoEnabled, cancelDownload, resetDownloadCancel,
     remoteVoice, rememberVoice, resolvedVoice,
     loadedVoice, loadedSource, localVoice, localManifest, pickVoice
   };

@@ -368,6 +368,10 @@ window.TTS = (function () {
   // 详情框用它显示「已缓存 N 句 / 下一句」，慢读时稳定、倍速时如实反映跟不上。
   function cacheStatus() {
     let ready = 0, nextText = '';
+    // 按缓存池里每句的真实来源分类计数：prebuilt=true 是「从已存预合成读出」，
+    // 否则是「实时合成已缓存」。详情框据此写「已读取 X 句 / 已缓存 Y 句」，
+    // 不再拿当前一句的 readMode 一刀切（那样整段实时朗读时看不到夹杂的已读取句）。
+    let readReady = 0, realtimeReady = 0;
     // 按朗读顺序统计已缓存音频各自用的音色：连续相同合并成一段，换音色另起一段，
     // 换回来也照实再写一段（不按音色名全局去重）。只覆盖已缓存的连续句，当前句不算。
     const voiceSegments = [];
@@ -375,6 +379,7 @@ window.TTS = (function () {
       const entry = audioCache.get(audioCacheKey(k));
       if (!entry || !entry.audio) break;
       ready++;
+      if (entry.prebuilt) readReady++; else realtimeReady++;
       if (!nextText) nextText = String((units[k] && units[k].text) || '');
       let v = '';
       if (entry.prebuilt) {
@@ -393,6 +398,8 @@ window.TTS = (function () {
     }
     return {
       ready: ready,
+      readReady: readReady,
+      realtimeReady: realtimeReady,
       nextText: nextText,
       synthText: synthQueue.length ? synthQueue[0].text : '',
       voiceSegments: voiceSegments

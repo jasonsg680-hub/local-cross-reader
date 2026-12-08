@@ -270,9 +270,8 @@ window.Sync = (function () {
             delete clone[key][protectId];
           }
         });
-        if (Array.isArray(state.history)) {
-          clone.history = state.history.filter(item => !item || item.bookId !== protectId);
-        }
+        // 历史按「书+设备+周」分档，两端各存各的、不会互相覆盖，
+        // 启动保护期不再过滤远端同书的历史：否则电脑上看不到手机的档、手机上也看不到电脑的。
         state = clone;
       }
       // 自动同步里记录远端「当前书」的位置；合并本身照旧按 updatedAt 取新。
@@ -410,19 +409,23 @@ window.Sync = (function () {
   // 自动同步：先拉取远端合并回本地，再把合并后的结果回写，保证两端进度一致。
   // 全程静默（不弹 toast、不刷 UI），由调用方决定是否刷新界面。
   let autoBusy = false;
-  async function syncNow(quiet, light) {
+  // maintenance=false：纯增量档，跳过一切低频维护活（旧 id 迁移/离线改名补写/显示名同步），
+  //   只做拉取+回推，供 333ms~15s 的高频/中频循环调用。
+  // maintenance=true（默认）：全量档，手动同步和启动同步用，维护活照常做。
+  async function syncNow(quiet, light, maintenance) {
     if (autoBusy) return false;
     if (!base() && location.protocol === 'file:') return false;
     autoBusy = true;
     try {
-      // 高频 light 档跳过书名同步和离线改名补写（都是低频维护活），
-      // 只做核心的拉取+回推，把每轮压到几次小请求。
-      if (!light) {
+      const doMaint = maintenance !== false;
+      // 维护活（迁移/改名/显示名）只走低频全量档，高频档一律跳过，
+      // 避免每轮都发 listRemote / 逐本 postMeta 这些又慢又没必要的请求。
+      if (doMaint && !light) {
         await migrateLegacyIds();
         await flushPendingMeta();
       }
       await pullState({ quiet: !!quiet, light: !!light });
-      if (!light) await syncDisplayNames();
+      if (doMaint && !light) await syncDisplayNames();
       await pushState({ light: !!light });
       return true;
     } catch (e) {
